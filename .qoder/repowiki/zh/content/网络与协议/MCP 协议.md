@@ -16,6 +16,21 @@
 - [codex-rs/codex-mcp/src/sandbox_metadata.rs](file://codex-rs/codex-mcp/src/sandbox_metadata.rs)
 - [codex-rs/codex-mcp/src/tool_request_meta.rs](file://codex-rs/codex-mcp/src/tool_request_meta.rs)
 - [codex-rs/codex-mcp/src/trusted_access.rs](file://codex-rs/codex-mcp/src/trusted_access.rs)
+- [codex-rs/rmcp-client/src/oauth_discovery.rs](file://codex-rs/rmcp-client/src/oauth_discovery.rs)
+- [codex-rs/rmcp-client/src/oauth_discovery_tests.rs](file://codex-rs/rmcp-client/src/oauth_discovery_tests.rs)
+- [codex-rs/rmcp-client/src/ema_identity.rs](file://codex-rs/rmcp-client/src/ema_identity.rs)
+- [codex-rs/rmcp-client/src/ema_exchange.rs](file://codex-rs/rmcp-client/src/ema_exchange.rs)
+- [codex-rs/rmcp-client/src/ema_auth.rs](file://codex-rs/rmcp-client/src/ema_auth.rs)
+- [codex-rs/rmcp-client/src/http_headers.rs](file://codex-rs/rmcp-client/src/http_headers.rs)
+- [codex-rs/rmcp-client/src/http_headers_tests.rs](file://codex-rs/rmcp-client/src/http_headers_tests.rs)
+- [codex-rs/rmcp-client/src/oauth.rs](file://codex-rs/rmcp-client/src/oauth.rs)
+- [codex-rs/rmcp-client/src/oauth/credential_store.rs](file://codex-rs/rmcp-client/src/oauth/credential_store.rs)
+- [codex-rs/rmcp-client/src/oauth/runtime.rs](file://codex-rs/rmcp-client/src/oauth/runtime.rs)
+- [codex-rs/rmcp-client/src/oauth/resolved_store.rs](file://codex-rs/rmcp-client/src/oauth/resolved_store.rs)
+- [codex-rs/rmcp-client/src/oauth/store_lock.rs](file://codex-rs/rmcp-client/src/oauth/store_lock.rs)
+- [codex-rs/rmcp-client/src/oauth/test_support.rs](file://codex-rs/rmcp-client/src/oauth/test_support.rs)
+- [codex-rs/rmcp-client/src/oauth/transport.rs](file://codex-rs/rmcp-client/src/oauth/transport.rs)
+- [codex-rs/rmcp-client/src/enterprise_oauth_login.rs](file://codex-rs/rmcp-client/src/enterprise_oauth_login.rs)
 </cite>
 
 ## 目录
@@ -24,11 +39,12 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与可观测性](#性能与可观测性)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
-10. [附录：MCP 服务器开发指南](#附录mcp-服务器开发指南)
+6. [远端 MCP 连接、OAuth 与企业身份](#远端-mcp-连接-oauth-与企业身份)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能与可观测性](#性能与可观测性)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
+11. [附录：MCP 服务器开发指南](#附录mcp-服务器开发指南)
 
 ## 简介
 本文件面向在 Codex 中集成和扩展 Model Context Protocol（MCP）的开发者，系统性说明 Codex 如何通过 `codex-mcp` crate 管理 MCP 服务器的发现、能力协商、工具注册与调用、资源访问、审批元数据、权限与安全边界，并给出 MCP 服务器开发与调试建议。
@@ -38,6 +54,7 @@ Codex 中的 MCP 集成围绕以下目标展开：
 - 通过会话级策略、沙箱策略与审计元数据，隔离不同来源的外部执行能力。
 - 支持多种传输（stdio、HTTP）、认证（OAuth、EMA、ChatGPT 托管）与协议版本模式。
 - 提供一致性测试与回归基线，确保对官方 MCP 客户端合规性的持续验证。
+- 在企业环境中处理 OIDC 元数据发现、Enterprise Identity（EMA）与自定义出站 HTTP 头注入。
 
 ## 项目结构
 `codex-mcp` 是 Codex 内部实现 MCP 集成的 Rust crate，其职责包括：
@@ -324,6 +341,226 @@ flowchart TD
 - [codex-rs/codex-mcp/src/trusted_access.rs:1-200](file://codex-rs/codex-mcp/src/trusted_access.rs#L1-L200)
 - [codex-rs/codex-mcp/src/binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
 
+## 远端 MCP 连接、OAuth 与企业身份
+
+本节聚焦 `codex-rs/rmcp-client` 中与远端 MCP 服务器进行 HTTP/OAuth 连接的实现更新。它补充了传统 MCP 协议之外的身份发现、企业 OIDC 交换、出站请求头增强与持久化凭证管理。
+
+### 公开 OAuth 元数据发现
+`oauth_discovery.rs` 提供 `discover_authorization_metadata`，用于通过 RMCP 的网络适配器与 MCP 资源发现发布的 OIDC/OpenID Connect 元数据：
+- 通过 `.well-known/oauth-authorization-server` 或相关受保护资源元数据定位授权服务器。
+- 返回结构化 `AuthorizationMetadata`，包含 `authorization_endpoint`、`token_endpoint` 及 `additional_fields`。
+- 对未发布、租户不匹配、服务不可用等情况区分处理：没有可用文档返回 `Ok(None)`，其余错误向上抛出。
+- 所有出站请求不带 application 凭据，便于独立验证受保护资源与授权服务器元数据的连通性。
+
+测试覆盖：
+- 仅在规范端点发布时才返回授权端点与令牌端点。
+- 无法访问或返回不一致 issuer 时会传播发现错误。
+- 可以从受保护资源元数据跳转到独立授权服务器，并保证首次请求不含敏感 Header。
+
+**章节来源**
+- [codex-rs/rmcp-client/src/oauth_discovery.rs:1-43](file://codex-rs/rmcp-client/src/oauth_discovery.rs#L1-L43)
+- [codex-rs/rmcp-client/src/oauth_discovery_tests.rs:1-142](file://codex-rs/rmcp-client/src/oauth_discovery_tests.rs#L1-L142)
+
+### EMA 身份解析与 ID-to-JAG Token 交换
+企业 MCP 连接由三部分组成：**身份解析**、**令牌交换** 与 **资源授权**。
+
+#### 身份解析
+`ema_identity.rs` 负责根据账户配置的 enterprise IdP，校验 ID token 并解析企业 IdP 的 `token_endpoint` 与客户端认证方式：
+- 有 refresh token 时使用 refresh token 作为交换 subject。
+- 如果没有 refresh token，说明需要重新登录；`resolve_ema_account_idp_identity` 返回需重新认证的错误。
+- 支持仅基于 ID token 的 enterprise OAuth flow：在未返回 `offline_access` 时回退到 ID token。
+- ID token 过期或被替换不会自动视为 grant 失效；只有实际交换失败才会触发重新认证。
+- `stored_ema_identity_is_usable` 和 `account_oidc_identity_is_usable` 分别用于验证持久化主体与账户绑定是否仍有效。
+
+```mermaid
+flowchart TD
+    Start["账户记录<br/>issuer / client_id / id_token / refresh_token"] --> ValidateId{"是否有 refresh token?"}
+    ValidateId -->|否| Reauth["返回企业重新认证错误"]
+    ValidateId -->|是| ValidateClaims["校验 ID token 与 issuer/client_id 绑定"]
+    ValidateClaims --> Discover["发现企业 IdP OIDC 元数据"]
+    Discover --> ResolveEndpoint["解析 token_endpoint 与客户端认证方式"]
+    ResolveEndpoint --> Subject{"subject 使用什么?"}
+    Subject -->|有 refresh token| RT["RefreshToken"]
+    Subject -->|无 refresh token| ID["IdToken"]
+    RT --> Exchange["进入 EMA ID-JAG 交换"]
+    ID --> Exchange
+```
+
+**图表来源**
+- [codex-rs/rmcp-client/src/ema_identity.rs:1-283](file://codex-rs/rmcp-client/src/ema_identity.rs#L1-L283)
+
+#### 令牌交换
+`ema_exchange.rs` 实现两个阶段的 EMA 交换：
+1. 向企业 IdP 交换 resource-bound assertion。
+2. 向 MCP 授权服务器换取 access token。
+
+关键特性：
+- 使用 `urn:ietf:params:oauth:grant-type:token-exchange` 的 token-exchange 与 JWT bearer 语义。
+- subject token 可能是 refresh token 或 ID token。
+- IdP 凭据 lease 必须在资源侧 I/O 之前释放，防止异步刷新泄漏。
+- 交换结果包装为 `EmaAccessToken`，含 `expires_in` 与交换完成时间。
+- SDK 抛出的 `EmaError` 会映射为 Codex 的可诊断 `EmaAuthFailure`，明确区分 IdP 与资源授权服务器阶段。
+
+```mermaid
+sequenceDiagram
+    participant Client as "Codex EMA 客户端"
+    participant IdP as "企业 IdP"
+    participant AS as "MCP 授权服务器"
+
+    Client->>IdP: "交换 identity provider 凭证"
+    IdP-->>Client: "resource-bound assertion"
+    Client->>AS: "交换为 MCP access token"
+    AS-->>Client: "access_token / expires_in"
+    Note over Client: "释放 IdP 凭据 lease"
+```
+
+**图表来源**
+- [codex-rs/rmcp-client/src/ema_exchange.rs:1-171](file://codex-rs/rmcp-client/src/ema_exchange.rs#L1-L171)
+
+#### 资源与授权元数据校验
+`ema_auth.rs` 在交换前对 MCP 资源 URL、授权服务器 URL 与公开元数据进行校验：
+- 支持可选 resource 与 mcp client id/secret。
+- 如果配置了 confidential client secret，必须同时配置 expected authorization server issuer。
+- 依次尝试 `/.well-known/oauth-authorization-server` 与 `/.well-known/openid-configuration`，并对多个 advertised issuers 逐个验证。
+- token endpoint 必须与企业期望 origin 一致。
+
+**章节来源**
+- [codex-rs/rmcp-client/src/ema_auth.rs:1-235](file://codex-rs/rmcp-client/src/ema_auth.rs#L1-L235)
+- [codex-rs/rmcp-client/src/ema_identity.rs:1-283](file://codex-rs/rmcp-client/src/ema_identity.rs#L1-L283)
+- [codex-rs/rmcp-client/src/ema_exchange.rs:1-171](file://codex-rs/rmcp-client/src/ema_exchange.rs#L1-L171)
+
+### 出站 HTTP 请求头注入
+`http_headers.rs` 提供 `with_http_headers_helper`，在 same-origin 出站请求上注入辅助进程提供的自定义 Header：
+
+- Helper 由命令和工作目录驱动，通常输出 `headers.json`。
+- 结果缓存到进程内共享 future，取消后仍保持 helper 清理顺序。
+- 默认禁止跟随重定向，避免后续跳转泄露 helper 头。
+- 如果请求已经带有显式 `Authorization` 头，或使用 MCP OAuth 与 token-endpoint client authentication，helper 头让位于这些显式凭据。
+- same-origin POST 返回 401/403 时，最多刷新一次 helper；刷新失败不会丢弃此前已缓存的头。
+- reserved header（例如 `Host`）会被直接报错，而不是回显。
+
+测试覆盖：
+- 保留异常路径的错误内容，但隐藏 secrets。
+- helper 被取消后仍可单独完成，随后被后续请求复用。
+- 非零退出码错误缓存，不重复执行 helper。
+- failed refresh 会共享上一次成功值，而不是立即替换。
+
+```mermaid
+flowchart TD
+    Request["同域 MCP HTTP 请求"] --> CheckAuth{"已有显式凭据?"}
+    CheckAuth -->|是| UseExisting["保留现有 Authorization"]
+    CheckAuth -->|否| Helper["运行 Headers Helper"]
+    Helper --> Cached["缓存 helper 响应"]
+    Helper --> Error["缓存错误"]
+    Cached --> Apply["应用辅助 Header"]
+    Error --> Reject["拒绝请求"]
+    Apply --> Post{"POST 返回 401/403?"}
+    Post -->|是| MaybeRefresh["仅当 refresh epoch 相同则重试"]
+    Post -->|否| Ok["正常返回"]
+```
+
+**图表来源**
+- [codex-rs/rmcp-client/src/http_headers.rs:1-395](file://codex-rs/rmcp-client/src/http_headers.rs#L1-L395)
+- [codex-rs/rmcp-client/src/http_headers_tests.rs:1-587](file://codex-rs/rmcp-client/src/http_headers_tests.rs#L1-L587)
+
+**章节来源**
+- [codex-rs/rmcp-client/src/http_headers.rs:1-395](file://codex-rs/rmcp-client/src/http_headers.rs#L1-L395)
+- [codex-rs/rmcp-client/src/http_headers_tests.rs:1-587](file://codex-rs/rmcp-client/src/http_headers_tests.rs#L1-L587)
+
+### OAuth 凭证存储、事务锁与 Telemetry
+`oauth.rs` 是 MCP OAuth 凭证管理的集中位置，新增/调整的内容集中在凭证解耦、store lock 与遥测方面：
+
+#### 凭证存储与运行时
+- `StoredOAuthTokens` 保留服务器名、URL、issuer、client_id、令牌响应与过期时间。
+- `refresh_expires_in_from_timestamp` 与 `token_needs_refresh` 控制是否需要主动刷新。
+- `OAuthRuntime` 统一 Legacy 与 Coordinated 两种刷新持久化模式：
+  - Legacy：沿用旧 persistor。
+  - Coordinated：拥有独立 `AuthorizationManager`，由外部线程任务主动预刷新。
+- 两种模式都遵循 RMCP 锁顺序：先持有 manager 再读取凭证，避免刷新与存取之间产生竞态。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unauthenticated
+    Unauthenticated --> AccessTokenAvailable : 获取 access_token
+    Unauthenticated --> AuthorizationRequired : 缺少凭证或已被拒绝
+    AccessTokenAvailable --> AuthorizationRequired : TokenRefreshRejected
+    AuthorizationRequired --> Refreshing : 刷新
+    Refreshing --> AccessTokenAvailable : 新令牌
+    Refreshing --> AuthorizationRequired : 刷新失败或凭证不匹配
+```
+
+**图表来源**
+- [codex-rs/rmcp-client/src/oauth/runtime.rs:1-186](file://codex-rs/rmcp-client/src/oauth/runtime.rs#L1-L186)
+- [codex-rs/rmcp-client/src/oauth/credential_store.rs:1-474](file://codex-rs/rmcp-client/src/oauth/credential_store.rs#L1-L474)
+
+#### OPAQUE、refresh transaction 与 store lock
+- 凭证刷新不再直接使用原始 refresh token 字符串；通过 `RefreshCredentialLock` 和 `install_tokens_in_manager` 等机制把 refresh transaction 交给 RMCP `AuthorizationManager`，降低多连接间的刷新冲突。
+- `ResolvedOAuthCredentialStore` 固定某个客户端生命周期内的存储后端，禁止在 mid-lifecycle 期间静默切换到另一个后端。
+- `store_lock.rs` 为 File 与 Secrets aggregate store 提供跨进程互斥锁，支持 shared read lock 与 exclusive write lock。
+- telemetry 记录 load/save/refresh-persist 等操作的 originator、store 与 hold 时长，但不改变锁策略。
+
+**章节来源**
+- [codex-rs/rmcp-client/src/oauth.rs:1-2060](file://codex-rs/rmcp-client/src/oauth.rs#L1-L2060)
+- [codex-rs/rmcp-client/src/oauth/credential_store.rs:1-474](file://codex-rs/rmcp-client/src/oauth/credential_store.rs#L1-L474)
+- [codex-rs/rmcp-client/src/oauth/runtime.rs:1-186](file://codex-rs/rmcp-client/src/oauth/runtime.rs#L1-L186)
+- [codex-rs/rmcp-client/src/oauth/resolved_store.rs:1-508](file://codex-rs/rmcp-client/src/oauth/resolved_store.rs#L1-L508)
+- [codex-rs/rmcp-client/src/oauth/store_lock.rs:1-313](file://codex-rs/rmcp-client/src/oauth/store_lock.rs#L1-L313)
+- [codex-rs/rmcp-client/src/oauth/test_support.rs:1-157](file://codex-rs/rmcp-client/src/oauth/test_support.rs#L1-L157)
+
+### Streamable HTTP OAuth 传输抽象
+`oauth/transport.rs` 定义 `OAuthStreamableHttpClient`，将 streamable HTTP 传输与 `OAuthRuntime` 解耦：
+- 每个 post_message/get_stream 调用根据是否有 auth_token 触发初次获取或刷新。
+- 首次请求成功后，如果返回 AuthRequired，会拿刚发过的 token 去刷新；刷新得到新 token 后才重试请求。
+- delete_session 使用 cached access token 清理会话，不会主动刷新或旋转 refresh token。
+- 该接口屏蔽了具体 `AuthorizationManager` 的内部实现，使上游只需要关心认证失败语义。
+
+```mermaid
+flowchart LR
+    Call["post_message / get_stream"] --> HasToken{"是否已有 auth_token?"}
+    HasToken -->|否| GetToken["runtime.get_access_token()"]
+    HasToken -->|是| Send["发送请求"]
+    GetToken --> Authorized{"是否取得访问令牌?"}
+    Authorized -->|否| RequireAuth["AuthRequired"]
+    Authorized -->|是| Send
+    Send --> Response{"是否 AuthRequired?"}
+    Response -->|否| Result["返回结果"]
+    Response -->|是| Refresh["runtime.refresh_access_token(rejected_token)"]
+    Refresh --> NewToken{"是否获得新 token?"}
+    NewToken -->|是| Retry["用新 token 重试"]
+    NewToken -->|否| RequireAuth
+```
+
+**图表来源**
+- [codex-rs/rmcp-client/src/oauth/transport.rs:1-131](file://codex-rs/rmcp-client/src/oauth/transport.rs#L1-L131)
+
+**章节来源**
+- [codex-rs/rmcp-client/src/oauth/transport.rs:1-131](file://codex-rs/rmcp-client/src/oauth/transport.rs#L1-L131)
+
+### 企业级 OAuth 登录
+`enterprise_oauth_login.rs` 提供浏览器驱动的 enterprise OAuth 登录流程，重点在于“浏览器回调完成”和“凭据持久化”之间的时序安全：
+- `EnterpriseOAuthCredentialGuard` 在删除或提交凭据前取得同一 server+issuer 的 exclusive lock。
+- `delete_enterprise_oauth_tokens` 会撤销先前企业登录 attempt，并删除已存储凭证。
+- `EnterpriseOAuthLoginHandle.wait()` 完成浏览器流程后不直接保存凭证，而是产出 `EnterpriseOAuthCredentials`。
+- `EnterpriseOAuthCredentials.commit_if` 在当前尝试未被注销、active account/configuration 仍然匹配时，以无 await 方式落盘。
+- 这避免了 logout 与 login 之间出现竞态：即使 callback 已完成，也只有在 guard 验证通过后才持久化。
+
+```mermaid
+flowchart TD
+    Login["发起企业浏览器登录"] --> Handle["获取 EnterpriseOAuthLoginHandle"]
+    Handle --> Complete["complete 并得到未持久化的 EnterpriseOAuthCredentials"]
+    Complete --> Guard["acquire Exclusive Credential Lock"]
+    Guard --> Validate{"账号和配置仍匹配?"}
+    Validate -->|否| Invalidate["撤销 previous enterprise sign-in"]
+    Validate -->|是| Commit["持久化到 Keyring"]
+    Commit --> Notify["通知客户端刷新 runtimes"]
+```
+
+**图表来源**
+- [codex-rs/rmcp-client/src/enterprise_oauth_login.rs:1-443](file://codex-rs/rmcp-client/src/enterprise_oauth_login.rs#L1-L443)
+
+**章节来源**
+- [codex-rs/rmcp-client/src/enterprise_oauth_login.rs:1-443](file://codex-rs/rmcp-client/src/enterprise_oauth_login.rs#L1-L443)
+
 ## 依赖关系分析
 `codex-mcp` 对外暴露大量类型，但内部模块耦合清晰：
 - `lib.rs` 集中导出公共 API。
@@ -365,16 +602,27 @@ graph LR
 - **指标**：工具列表耗时、未命中缓存的工具获取耗时、`codex.apps.refresh.duration_ms` 等指标便于定位瓶颈。
 - **连接数监控**：`LIVE_CONNECTIONS` 暴露当前活跃 MCP 连接数量。
 
+远端连接方面的新增可观测点包括：
+- MCP OAuth 存储操作的 load/save/refresh-persist telemetry。
+- OAuth store lock 的 contention 与 hold duration。
+- EMA 身份解析与令牌交换的详细 failure mapping。
+- Headers helper 的执行状态与错误缓存。
+
 优化建议：
 - 对稳定 MCP 服务器启用工具目录缓存。
 - 合理设置 `optional_mcp_startup_grace`，避免 Optional 服务器拖慢整体启动。
 - 对高频工具调用复用 `PreparedMcpCall`，避免重新准备。
 - 使用只读工具与只读过滤减少副作用。
+- 对需要 EMA 的企业服务器，确保 OIDC metadata 可被发现，减少多次 `.well-known` 试探。
+- 对 HTTP 头注入，尽量让 helper 返回稳定头，避免不必要的 401/403 刷新循环。
 
 **章节来源**
 - [codex-rs/codex-mcp/src/connection_manager.rs:1-200](file://codex-rs/codex-mcp/src/connection_manager.rs#L1-L200)
 - [codex-rs/codex-mcp/src/rmcp_client.rs:1-200](file://codex-rs/codex-mcp/src/rmcp_client.rs#L1-L200)
 - [codex-rs/codex-mcp/src/binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
+- [codex-rs/rmcp-client/src/oauth/resolved_store.rs:1-508](file://codex-rs/rmcp-client/src/oauth/resolved_store.rs#L1-L508)
+- [codex-rs/rmcp-client/src/oauth/store_lock.rs:1-313](file://codex-rs/rmcp-client/src/oauth/store_lock.rs#L1-L313)
+- [codex-rs/rmcp-client/src/http_headers.rs:1-395](file://codex-rs/rmcp-client/src/http_headers.rs#L1-L395)
 
 ## 故障排查指南
 常见问题与定位方式：
@@ -384,25 +632,37 @@ graph LR
 - **权限被拒绝**：确认 `McpPermissionSource` 使用的是线程权限还是环境沙箱权限，并检查 `PermissionProfile`。
 - **Elicitation 未出现**：确认 `client_mcp_extensions` 是否启用相应扩展，以及 `ElicitationRequestRouter` 是否处于开放状态。
 - **沙箱策略未生效**：确认服务器是否声明 `codex/sandbox-state` 能力，以及本地 stdio 是否具备可信 CLI 路径。
+- **企业 OAuth 元数据不可用**：检查 `.well-known/oauth-authorization-server` 或 `/.well-known/openid-configuration` 是否返回匹配的 issuer 与端点。
+- **EMA 身份刷新无效**：确认是否有 refresh token；若无，应重新登录；若有但反复 InvalidGrant，需检查 IdP 与资源授权服务器阶段的区别。
+- **HTTP 头注入失败**：检查 helper 输出是否为合法 JSON、是否包含 reserved header，以及请求是否是 same-origin POST。
 
 参考文件：
 - 认证与连接器失败处理：[codex-rs/codex-mcp/src/auth_elicitation.rs:1-200](file://codex-rs/codex-mcp/src/auth_elicitation.rs#L1-L200)
 - Elicitation 路由与拒绝逻辑：[codex-rs/codex-mcp/src/elicitation.rs:200-591](file://codex-rs/codex-mcp/src/elicitation.rs#L200-L591)
 - 沙箱策略与 launcher：[codex-rs/codex-mcp/src/sandbox_metadata.rs:1-82](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L82)
 - 连接与启动错误：[codex-rs/codex-mcp/src/connection_manager.rs:1-200](file://codex-rs/codex-mcp/src/connection_manager.rs#L1-L200)
+- EMA 身份与交换：[codex-rs/rmcp-client/src/ema_identity.rs:1-283](file://codex-rs/rmcp-client/src/ema_identity.rs#L1-L283)、[codex-rs/rmcp-client/src/ema_exchange.rs:1-171](file://codex-rs/rmcp-client/src/ema_exchange.rs#L1-L171)、[codex-rs/rmcp-client/src/ema_auth.rs:1-235](file://codex-rs/rmcp-client/src/ema_auth.rs#L1-L235)
+- OAuth 发现与 HTTP 头：[codex-rs/rmcp-client/src/oauth_discovery.rs:1-43](file://codex-rs/rmcp-client/src/oauth_discovery.rs#L1-L43)、[codex-rs/rmcp-client/src/http_headers.rs:1-395](file://codex-rs/rmcp-client/src/http_headers.rs#L1-L395)
+- Enterprise 登录与凭据锁：[codex-rs/rmcp-client/src/enterprise_oauth_login.rs:1-443](file://codex-rs/rmcp-client/src/enterprise_oauth_login.rs#L1-L443)、[codex-rs/rmcp-client/src/oauth/store_lock.rs:1-313](file://codex-rs/rmcp-client/src/oauth/store_lock.rs#L1-L313)
 
 **章节来源**
 - [codex-rs/codex-mcp/src/auth_elicitation.rs:1-200](file://codex-rs/codex-mcp/src/auth_elicitation.rs#L1-L200)
 - [codex-rs/codex-mcp/src/elicitation.rs:200-591](file://codex-rs/codex-mcp/src/elicitation.rs#L200-L591)
 - [codex-rs/codex-mcp/src/sandbox_metadata.rs:1-82](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L82)
 - [codex-rs/codex-mcp/src/connection_manager.rs:1-200](file://codex-rs/codex-mcp/src/connection_manager.rs#L1-L200)
+- [codex-rs/rmcp-client/src/oauth_discovery.rs:1-43](file://codex-rs/rmcp-client/src/oauth_discovery.rs#L1-L43)
+- [codex-rs/rmcp-client/src/ema_identity.rs:1-283](file://codex-rs/rmcp-client/src/ema_identity.rs#L1-L283)
+- [codex-rs/rmcp-client/src/ema_exchange.rs:1-171](file://codex-rs/rmcp-client/src/ema_exchange.rs#L1-L171)
+- [codex-rs/rmcp-client/src/http_headers.rs:1-395](file://codex-rs/rmcp-client/src/http_headers.rs#L1-L395)
+- [codex-rs/rmcp-client/src/enterprise_oauth_login.rs:1-443](file://codex-rs/rmcp-client/src/enterprise_oauth_login.rs#L1-L443)
 
 ## 结论
-Codex 的 MCP 集成并非简单 JSON-RPC 封装，而是一个包含连接管理、能力协商、工具目录缓存、权限绑定、沙箱策略、可信访问、认证提示与一致性测试的完整子系统。对使用者而言，最重要的原则是：
+Codex 的 MCP 集成并非简单 JSON-RPC 封装，而是一个包含连接管理、能力协商、工具目录缓存、权限绑定、沙箱策略、可信访问、认证提示、OIDC/EMA 企业身份、出站 HTTP 头增强与凭证持久化的完整子系统。对使用者而言，最重要的原则是：
 - 将 MCP 服务器视为受限外部执行能力。
 - 通过 `McpConfig` 和 `McpPermissionSource` 控制权限范围。
 - 使用 `SandboxState` 与可信访问上下文记录调用上下文。
 - 借助 elicitation 机制处理交互式审批与认证。
+- 在企业环境中依赖 OIDC 元数据发现、EMA 身份交换与 store lock，避免凭据与登录状态的竞态。
 - 通过 conformance 测试保证协议兼容性与稳定性。
 
 ## 附录：MCP 服务器开发指南
@@ -425,6 +685,8 @@ Codex 的 MCP 集成并非简单 JSON-RPC 封装，而是一个包含连接管�
 - 查看工具目录缓存命中率与工具列表耗时指标。
 - 在本地 stdio 服务器上打印收到的 `_meta`，确认 sandbox-state 与 launcher 是否按预期注入。
 - 对 `codex_apps` 连接器失败，检查返回的 `is_auth_failure` 与 `error_action`，确保提示链路可恢复。
+- 对企业 OAuth 服务器，使用 OIDC/WKD 元数据断言授权端点与 issuer 是否与配置一致。
+- 对 HTTP 头注入类问题，先验证 helper 输出 JSON 是否包含 reserved header，再检查 same-origin 与重定向行为。
 
 **章节来源**
 - [codex-rs/codex-mcp/README.md:1-37](file://codex-rs/codex-mcp/README.md#L1-L37)

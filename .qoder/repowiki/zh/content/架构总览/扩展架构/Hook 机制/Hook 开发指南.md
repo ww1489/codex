@@ -18,6 +18,19 @@
 - [codex-rs/hooks/src/events/pre_tool_use.rs](file://codex-rs/hooks/src/events/pre_tool_use.rs)
 - [codex-rs/hooks/src/events/session_start.rs](file://codex-rs/hooks/src/events/session_start.rs)
 - [codex-rs/hooks/src/events/permission_request.rs](file://codex-rs/hooks/src/events/permission_request.rs)
+- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs)
+- [codex-rs/message-board/src/tools/selection.rs](file://codex-rs/message-board/src/tools/selection.rs)
+- [codex-rs/message-board/src/tools.rs](file://codex-rs/message-board/src/tools.rs)
+- [codex-rs/message-board/src/local/queries.rs](file://codex-rs/message-board/src/local/queries.rs)
+- [codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs](file://codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs)
+- [codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs](file://codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs)
+- [codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs](file://codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs)
+- [codex-rs/ext/guardian-v2/src/async_scorer/classification.rs](file://codex-rs/ext/guardian-v2/src/async_scorer/classification.rs)
+- [codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs](file://codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs)
+- [codex-rs/ext/history-notes/src/requests.rs](file://codex-rs/ext/history-notes/src/requests.rs)
+- [codex-rs/ext/history-notes/src/tools.rs](file://codex-rs/ext/history-notes/src/tools.rs)
+- [codex-rs/ext/history-notes/src/backend.rs](file://codex-rs/ext/history-notes/src/backend.rs)
+- [codex-rs/ext/history-notes/src/extension.rs](file://codex-rs/ext/history-notes/src/extension.rs)
 </cite>
 
 ## 目录
@@ -32,9 +45,10 @@
 9. [错误处理、日志与监控](#错误处理日志与监控)
 10. [环境变量、工作目录与资源访问](#环境变量工作目录与资源访问)
 11. [Hook 开发模板与最佳实践](#hook-开发模板与最佳实践)
-12. [常见问题与排障](#常见问题与排障)
-13. [打包、发布与分发](#打包发布与分发)
-14. [结论](#结论)
+12. [常见 Hook 扩展模式](#常见-hook-扩展模式)
+13. [常见问题与排障](#常见问题与排障)
+14. [打包、发布与分发](#打包发布与分发)
+15. [结论](#结论)
 
 ## 引言
 本指南面向 Codex CLI Hook 开发者，说明如何在当前代码库中理解、实现、调试和测试 Hook。Hook 是 Codex 在执行模型请求、工具调用、权限审批、会话生命周期等关键路径时触发的扩展点。Codex 的 Hook 系统支持：
@@ -43,20 +57,17 @@
 - MCP（Model Context Protocol）工具 Hook
 - 环境绑定 Hook
 - 执行器作用域 Hook
+- 基于扩展注册表的内置与远程工具 Hook
 
-本文从仓库源码出发，给出体系化说明，包括 Hook 发现、匹配、调度、执行、输出解析、MCP 集成、状态持久键、事件负载结构、以及开发与运维注意事项。
+本文从仓库源码出发，给出体系化说明，包括 Hook 发现、匹配、调度、执行、输出解析、MCP 集成、状态持久键、事件负载结构，以及 Guardian v3、Guardian v2、history-notes 等实际 Hook 扩展的行为差异。
 
 ## 项目结构
-Hook 相关代码集中在 `codex-rs/hooks` 包中，采用按职责分层的 Rust crate 组织方式：
-- `lib.rs`：对外导出 Hook 类型、事件名称、Hook 列表结果、上下文等公共 API。
-- `engine/`：Hook 引擎核心，包含发现、匹配、调度、命令执行、MCP 执行、输出解析、信任与指纹等。
-- `events/`：具体 Hook 事件的输入、输出、预览和运行逻辑。
-- `schema.rs`：生成各事件 JSON Schema 及 fixture，约束 Hook 标准输入输出。
-- `environment.rs`：描述“环境 Hook”的执行契约。
-- `mcp.rs`：定义 Hook 调用的 MCP 抽象。
-- `registry.rs`：组装 Hooks 配置、注册引擎、暴露列出 Hook 的能力。
-- `types.rs`：通用 Hook 函数签名、负载、响应等基础类型。
-- `context.rs`：模型可见的 Hook 上下文包装。
+Hook 相关代码主要集中在 `codex-rs/hooks` 包中，同时多个扩展 crate 通过扩展注册表或消息板协议提供工具能力：
+- `codex-rs/hooks`：通用的 Hook 引擎、事件驱动、命令式执行和 MCP 工具桥接。
+- `codex-rs/ext/guardian-v3`：评审对话中的证据检索工具、订阅管理与引导语。
+- `codex-rs/message-board`：通用消息板工具、查询和订阅契约，供上层 Hook 使用。
+- `codex-rs/ext/guardian-v2`：异步评分策略、对话准入复用、分类指标和 wrapper 延迟折扣。
+- `codex-rs/ext/history-notes`：历史恢复与私有笔记工具，包含请求类型、工具注册、HTTP 后端和扩展安装逻辑。
 
 ```mermaid
 graph TB
@@ -64,14 +75,12 @@ graph TB
     B --> C["hooks/engine/dispatcher.rs<br/>选择与调度"]
     B --> D["hooks/engine/command_runner.rs<br/>命令执行与异步任务"]
     B --> E["hooks/engine/mcp_runner.rs<br/>MCP 工具调用"]
-    B --> F["hooks/engine/discovery.rs<br/>发现与加载"]
     A --> G["hooks/registry.rs<br/>Hooks 装配"]
     A --> H["hooks/types.rs<br/>HookFn/HookPayload"]
     A --> I["hooks/environment.rs<br/>环境 Hook 执行契约"]
     A --> J["hooks/mcp.rs<br/>HookMcpCall/Executor"]
-    A --> K["hooks/context.rs<br/>HookContext"]
-    A --> L["hooks/schema.rs<br/>JSON Schema 与固定数据"]
-    A --> M["hooks/events/*.<br/>事件输入/输出/运行"]
+    X["ext/guardian-v3/retrieval_tools.rs<br/>评审检索工具绑定"] --> Y["message-board/*<br/>消息板工具契约"]
+    Z["ext/history-notes/*<br/>历史与笔记扩展"] --> W["后端 HTTP 代理与工具注册"]
 ```
 
 图表来源
@@ -80,8 +89,13 @@ graph TB
 - [codex-rs/hooks/src/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mcp_runner.rs:1-183](file://codex-rs/hooks/src/engine/mcp_runner.rs#L1-L183)
-- [codex-rs/hooks/src/engine/discovery.rs:1-200](file://codex-rs/hooks/src/engine/discovery.rs#L1-L200)
 - [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
+- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:1-101](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L1-L101)
+- [codex-rs/message-board/src/tools/selection.rs:1-23](file://codex-rs/message-board/src/tools/selection.rs#L1-L23)
+- [codex-rs/message-board/src/tools.rs:107-134](file://codex-rs/message-board/src/tools.rs#L107-L134)
+- [codex-rs/message-board/src/local/queries.rs:132-154](file://codex-rs/message-board/src/local/queries.rs#L132-L154)
+- [codex-rs/ext/history-notes/src/tools.rs:1-130](file://codex-rs/ext/history-notes/src/tools.rs#L1-L130)
+- [codex-rs/ext/history-notes/src/backend.rs:1-167](file://codex-rs/ext/history-notes/src/backend.rs#L1-L167)
 
 章节来源
 - [codex-rs/hooks/src/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
@@ -104,7 +118,7 @@ graph TB
 - [codex-rs/hooks/src/context.rs:1-18](file://codex-rs/hooks/src/context.rs#L1-L18)
 
 ## 架构总览
-Hook 的执行流程由“事件驱动 + 处理器选择 + 调度执行”构成。
+Hook 的执行流程由“事件驱动 + 处理器选择 + 调度执行”构成；扩展型 Hook 还可能通过 `ToolContributor` 或 `ExtensionRegistryBuilder` 把工具注册到工具层，再被上层调用。
 
 ```mermaid
 sequenceDiagram
@@ -113,6 +127,7 @@ sequenceDiagram
     participant Engine as "Hook 引擎"
     participant Dispatcher as "调度器"
     participant Runner as "命令运行时/MCP 执行器"
+    participant Extension as "扩展工具贡献者"
     participant External as "外部进程或 MCP 服务器"
 
     Caller->>Registry: 构造 Hooks(配置, ThreadId, MCP 执行器)
@@ -128,6 +143,8 @@ sequenceDiagram
         Runner->>External: 调用 MCP 工具并传参
         External-->>Runner: 返回文本结果
     end
+    note over Extension: ToolContributor/ExtensionRegistryBuilder 注册工具
+    Extension-->>Caller: 暴露 structured tools 契约
     Runner-->>Engine: HandlerRunResult
     Engine-->>Caller: HookCompletedEvent / 业务结果
 ```
@@ -137,6 +154,7 @@ sequenceDiagram
 - [codex-rs/hooks/src/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mcp_runner.rs:1-183](file://codex-rs/hooks/src/engine/mcp_runner.rs#L1-L183)
+- [codex-rs/ext/history-notes/src/extension.rs:136-182](file://codex-rs/ext/history-notes/src/extension.rs#L136-L182)
 
 ## 详细组件分析
 
@@ -239,48 +257,6 @@ MCP 工具 Hook 通过 `run_mcp_tool` 执行：
 章节来源
 - [codex-rs/hooks/src/events/common.rs:1-200](file://codex-rs/hooks/src/events/common.rs#L1-L200)
 
-### Hook 发现与配置加载
-Hook 发现从配置层栈和插件源加载：
-- 支持托管要求、用户配置、项目配置、插件配置。
-- 支持 JSON 与 TOML 两种 Hook 配置形式。
-- 对同时存在 JSON 和 TOML 的情况发出警告，建议单一表示。
-- 根据配置层栈计算 Hook 状态，受策略控制是否仅允许托管 Hook。
-- 对必需托管 Hook 的加载失败进行报告，并在注册阶段强制检查。
-
-章节来源
-- [codex-rs/hooks/src/engine/discovery.rs:1-200](file://codex-rs/hooks/src/engine/discovery.rs#L1-L200)
-
-### 注册表与生命周期
-`Hooks` 负责：
-- 根据配置创建引擎。
-- 保存线程级环境快照。
-- 创建异步通道接收 Hook 完成事件。
-- 追加环境 Hook 和执行器 Hook。
-- 列出 Hook 清单，包括未启用或未信任的处理器。
-- 为记忆整理场景过滤出仅用于内部策略和清理的处理器。
-
-章节来源
-- [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
-
-### Hook 类型与负载
-- `HookFn` 是统一的异步函数签名，接收 `HookPayload` 并返回 `HookResult`。
-- `HookResult` 支持成功、继续失败、中止失败三种语义。
-- `HookPayload` 包含会话 ID、工作目录、客户端标识、触发时间和 Hook 事件。
-- `HookContext` 是模型可见的 Hook 上下文包装，包含文本与内容元数据。
-
-章节来源
-- [codex-rs/hooks/src/types.rs:1-152](file://codex-rs/hooks/src/types.rs#L1-L152)
-- [codex-rs/hooks/src/context.rs:1-18](file://codex-rs/hooks/src/context.rs#L1-L18)
-
-### 环境 Hook 与 MCP 抽象
-- 环境 Hook 由 `EnvironmentHookSource` 描述，绑定环境 ID、工作目录和 Hook 配置。
-- `HookEnvironmentExecutor` 是环境 Hook 的执行契约，必须遵守超时、终止超时进程、限制捕获输出。
-- MCP Hook 抽象由 `HookMcpCall` 和 `HookMcpExecutor` 组成，隔离 Hook 引擎与 MCP 层的具体实现。
-
-章节来源
-- [codex-rs/hooks/src/environment.rs:1-35](file://codex-rs/hooks/src/environment.rs#L1-L35)
-- [codex-rs/hooks/src/mcp.rs:1-30](file://codex-rs/hooks/src/mcp.rs#L1-L30)
-
 ## 依赖关系分析
 
 ```mermaid
@@ -323,10 +299,24 @@ classDiagram
         +execute(call)
     }
 
+    class LiveRetrievalBinding {
+        +tool_names()
+        +tools()
+    }
+
+    class HistoryNotesExtension {
+        +on_thread_start()
+        +on_config_changed()
+        +contribute_thread_context()
+        +tools()
+    }
+
     Hooks --> ClaudeHooksEngine : "组合"
     ClaudeHooksEngine --> ConfiguredHandler : "持有"
     ClaudeHooksEngine --> CommandHookRuntime : "使用"
     ClaudeHooksEngine --> HookMcpExecutor : "调用"
+    LiveRetrievalBinding --> MessageBoardTools : "使用"
+    HistoryNotesExtension --> HttpBackend : "通过 HTTP 访问"
 ```
 
 图表来源
@@ -334,6 +324,9 @@ classDiagram
 - [codex-rs/hooks/src/engine/mod.rs:1-200](file://codex-rs/hooks/src/engine/mod.rs#L1-L200)
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/mcp.rs:1-30](file://codex-rs/hooks/src/mcp.rs#L1-L30)
+- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:1-101](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L1-L101)
+- [codex-rs/ext/history-notes/src/extension.rs:136-182](file://codex-rs/ext/history-notes/src/extension.rs#L136-L182)
+- [codex-rs/ext/history-notes/src/backend.rs:1-167](file://codex-rs/ext/history-notes/src/backend.rs#L1-L167)
 
 章节来源
 - [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
@@ -345,12 +338,14 @@ classDiagram
 - Hook 上下文输出可能很大，因此通过溢出机制将超出限制的上下文写入文件，避免阻塞主流程。
 - 命令执行使用平台特定的 PTY 或进程抽象，提高交互能力和可靠性。
 - MCP 调用会扣除信任验证耗时，保证整体超时预算不被子步骤耗尽。
+- message-board 只读工具的并行调用由 `MessageBoardTool::READ_ONLY` 控制；`SubscribedChannels` 也被视为可并行。
 
 优化建议：
 - 尽量让长时间运行的任务使用异步 Hook。
 - 对大输出使用上下文溢出，避免阻塞。
 - 合理设置超时，避免远程 MCP 服务拖慢整个调用链。
 - 避免在同步 Hook 中执行重 IO。
+- 对于需要跨线程共享但仅读取的消息板查询，应复用只读工具。
 
 [本节为一般性指导，不直接分析具体文件]
 
@@ -390,17 +385,21 @@ classDiagram
 - MCP 执行失败会返回错误字符串，并将 exit_code 置空。
 - 序列化失败会生成 Hook 完成事件，状态为失败，并附带错误消息。
 - 必需托管 Hook 加载失败会在注册阶段抛出错误，阻止会话启动。
+- message-board 工具会按 `BoardToolError::Model` 或 `PermissionDenied` 返回结构化错误，并在输出超限时报错。
 
 ### 日志与监控
 - 调度器对执行器作用域 Hook 失败记录警告日志。
 - MCP 工具调用带 trace 日志，包含服务器、工具名、超时秒数等字段。
 - Hook 完成事件包含运行摘要，适合上报指标和审计。
+- Guardian v2 分类结果通过 metrics 记录 outcome、context_mode、failure_reason、duration，并通过 analytics 携带 `classifier_turn_id`。
 
 章节来源
 - [codex-rs/hooks/src/types.rs:1-152](file://codex-rs/hooks/src/types.rs#L1-L152)
 - [codex-rs/hooks/src/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mcp_runner.rs:1-183](file://codex-rs/hooks/src/engine/mcp_runner.rs#L1-L183)
 - [codex-rs/hooks/src/engine/discovery.rs:1-200](file://codex-rs/hooks/src/engine/discovery.rs#L1-L200)
+- [codex-rs/message-board/src/tools.rs:107-134](file://codex-rs/message-board/src/tools.rs#L107-L134)
+- [codex-rs/ext/guardian-v2/src/async_scorer/classification.rs:318-498](file://codex-rs/ext/guardian-v2/src/async_scorer/classification.rs#L318-L498)
 
 ## 环境变量、工作目录与资源访问
 
@@ -473,6 +472,101 @@ classDiagram
 
 [本节为概念性指导，不直接分析具体文件]
 
+## 常见 Hook 扩展模式
+
+### Guardian v3 评审检索工具
+Guardian v3 新增评审场景下的“live board”工具，供评审者在隔离审阅对话中按需搜索和阅读真实证据，并可管理服务端订阅。
+
+核心能力：
+- 命名空间：工具名称统一归入 `guardian_board` 命名空间。
+- 只读与订阅：默认提供 `get_channels`、`list_threads`、`search_posts`、`read_thread`、`read_post`、`subscribed_channels` 只读工具，并扩展 `subscribe`、`unsubscribe` 订阅工具。
+- 独立绑定：`LiveRetrievalBinding` 绑定 `AgentMessageBoard`、`ThreadId` 和 `AgentPath`，要求底层 storage namespace 必须是 Guardian board 命名空间，否则构造函数返回错误。
+- 搜索参数路径：通过 `with_json_search("/original/payload/arguments")` 把 JSON 参数映射到消息板搜索接口，从而支持主题、频道、标签、搜索词及证据 ID 等过滤条件。
+- 权限约束：测试确认审查者只能改变自身订阅，不能篡改其他 actor 的订阅；非法目标（如把 thread ID 当 channel 订阅）会失败。
+- 默认引导：评测验证默认的 retrieval guidance 会提示模型使用 `guardian_board` 工具，而不是旧的历史对话提示。
+
+工具契约来源：
+- 只读能力与并行语义来自 `MessageBoardTool::READ_ONLY`，其中 `SearchPosts`、`ReadThread`、`ReadPost` 支持并行。
+- `SubscribedChannels` 不在只读数组中，但 `supports_parallel_tool_calls` 明确允许其并行。
+- `subscribed_channels` 通过 SQL 查询当前调用者的活跃频道订阅，并按页返回。
+
+开发要点：
+- 不要在普通 agent board 上使用 `LiveRetrievalBinding`；它必须指向 Guardian board。
+- 对评审者来说，订阅变更只会影响该 reviewer，不会影响原证据作者或其他 review actor。
+- 工具参数应保持稳定的 JSON 结构，由上层 message-board 契约统一管理。
+
+章节来源
+- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:1-101](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L1-L101)
+- [codex-rs/message-board/src/tools/selection.rs:5-23](file://codex-rs/message-board/src/tools/selection.rs#L5-L23)
+- [codex-rs/message-board/src/tools.rs:107-134](file://codex-rs/message-board/src/tools.rs#L107-L134)
+- [codex-rs/message-board/src/local/queries.rs:132-154](file://codex-rs/message-board/src/local/queries.rs#L132-L154)
+- [codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs:1-81](file://codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs#L1-L81)
+- [codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs:1-160](file://codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs#L1-L160)
+
+### history-notes 扩展的数据访问契约
+history-notes 扩展提供“历史恢复”和“私有笔记”两个工具命名空间，供模型在上下文窗口重置或滚动时继续执行任务，而不向用户披露实现细节。
+
+主要契约：
+- 命名空间：
+  - `history`：用于找回 prior conversation，支持列出 context windows、列出/读取/search 历史项。
+  - `notes`：用于维护 survive context-window transitions 的虚拟路径笔记，支持列文件、按行范围读取、全文搜索、追加和覆盖写文件。
+- 请求类型：
+  - `HistoryListWindows`：列出 agent 的 context windows。
+  - `HistoryListItems`：按 window、role、tool_namespace、tool_name 等过滤历史项。
+  - `HistoryReadItem`：按 item_id 和 window_id 读取限定字符范围。
+  - `HistorySearchContents`：按大小写敏感的 literal substring 搜索历史内容。
+  - `NotesListFilesByPrefix`：按虚拟路径前缀列举笔记。
+  - `NotesReadFile`：按 path 和 1-based start_line/stop_line 读取行。
+  - `NotesSearchContents`：按 literal substring 搜索笔记行。
+  - `NotesAppendToFile`：追加加密文本。
+  - `NotesWriteFile`：覆盖写入加密文本。
+- 工具注册：
+  - `register_tools!` 宏把 catalog key、工具名、请求类型和 HTTP route 集中注册。
+  - 历史工具包含 `list_windows`、`list_items`、`read_item`、`search_contents`。
+  - 笔记工具包含 `list_files_by_prefix`、`read_file`、`search_contents`、`append_to_file`、`write_file`。
+- 后端协议：
+  - `HttpBackend` 使用 OpenAI model provider 转发到 `alpha/history/v2/*` 和 `alpha/notes/v2/*`。
+  - 搜索内容和笔记写操作通过 `x-openai-encrypted-tool-arguments` 头通知后端参数已加密。
+  - 输出截断策略通过 `x-openai-tool-output-truncation-policy` 传递。
+  - 超时固定为 35 秒，错误前缀统一为 `Unable to perform operation:`。
+- 扩展生命周期：
+  - `HistoryNotesExtension` 在 `ThreadLifecycleContributor` 中注入 `HttpContext`（session_id、current_agent_name）。
+  - 通过 `ConfigContributor` 根据 token_budget、model_provider 和 auth 条件决定是否启用 HTTP 后端。
+  - 通过 `ContextContributor` 拉取 notes.thread_hint 片段，并以 `PromptFragment::tool` 形式插入 context window。
+  - 通过 `ToolContributor` 暴露 registered tools，并支持 step-scoped `tools_for_step`。
+
+开发要点：
+- 这些工具设计为 private model-only state，实现文档明确禁止向用户披露工具存在、参数、存储路径或隐私内容。
+- 笔记路径是虚拟路径，不是真实文件系统路径；相对路径基于 `<agent_name>/notes`。
+- 列表和搜索具有最终一致性，写入结果立即反映在读取，但索引可能延迟出现。
+- 搜索参数的 `encrypted` 属性用于提示该参数不应明文出现在模型输出或日志中。
+
+章节来源
+- [codex-rs/ext/history-notes/src/requests.rs:1-238](file://codex-rs/ext/history-notes/src/requests.rs#L1-L238)
+- [codex-rs/ext/history-notes/src/tools.rs:1-200](file://codex-rs/ext/history-notes/src/tools.rs#L1-L200)
+- [codex-rs/ext/history-notes/src/backend.rs:1-167](file://codex-rs/ext/history-notes/src/backend.rs#L1-L167)
+- [codex-rs/ext/history-notes/src/extension.rs:1-182](file://codex-rs/ext/history-notes/src/extension.rs#L1-L182)
+
+### Guardian v2 异步评分与对话准入行为更新
+Guardian v2 并非典型意义上的“CLI Hook”，但它的 async_scorer 通过扩展 API 参与调用决策链路，相关行为应与 Hook 开发者的异步评估和状态管理理解保持一致。
+
+重要更新：
+- 过期 policy revision 晚到 action 的处理：score 层维护 action freshness、wrapper tracking、JS allowance，且 pending classification 仅在不活跃的 action 过期；已发布的 score 不会被另一份 policy 刷新。
+- 对话准入语义：测试验证新的 policy revision 可与旧的 `ConversationBackend` 共享容量；更早的 observation 仍保留最后一个可用 slot，避免新策略因旧队列占满而无法 admit。
+- 分类指标：metrics 新增分类相关的 metric 常量，并在 analytics 事件中携带 `classification_turn_id`，用于跟踪分类发生在哪个 turn。
+- wrapper 延迟折扣：`WrapperLag` 使用 `VecDeque` 追踪 code-mode wrapper 的起止 index，并对属于活跃 parent wrapper 的未打分 action 进行折扣；延迟单位在结构中是整数 index lag，不表示固定阈值；与旧版相比，延迟跟踪更精确地跟随 tool call index，而不是用固定 u32 阈值表达。
+
+Hook 开发启示：
+- 异步评分/异步 Hook 应避免“老策略覆盖新动作”：已完成结果应按 action index 和 timestamp 做不可逆累积。
+- 排队类系统应区分“容量占用”与“策略版本”：capacity 可共享，但评分策略必须随 revision 隔离。
+- 指标应带上 turn_id、item_id、risk_level、outcome 等低基数 tag，方便故障回溯。
+- 延迟统计应避免隐式硬编码阈值，改用基于调用顺序和父子关系的折扣计算。
+
+章节来源
+- [codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs:1-36](file://codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs#L1-L36)
+- [codex-rs/ext/guardian-v2/src/async_scorer/classification.rs:318-498](file://codex-rs/ext/guardian-v2/src/async_scorer/classification.rs#L318-L498)
+- [codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs:1-95](file://codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs#L1-L95)
+
 ## 常见问题与排障
 
 ### 问题一：Hook 没有执行
@@ -531,24 +625,60 @@ classDiagram
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 
+### 问题五：Guardian v3 检索工具无法访问证据
+可能原因：
+- 绑定的 board 不是 Guardian board，storage namespace 不符。
+- 使用了普通的 agent board 而非 isolated guardian board。
+- 搜索参数格式不符合 message-board 契约。
+
+排查步骤：
+- 确认 `LiveRetrievalBinding::new` 能成功构造。
+- 确认 `storage_namespace()` 返回 Guardian board namespace。
+- 验证 `search_posts`、`read_post` 参数与消息板契约一致。
+
+章节来源
+- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:38-96](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L38-L96)
+- [codex-rs/message-board/src/local/queries.rs:132-154](file://codex-rs/message-board/src/local/queries.rs#L132-L154)
+
+### 问题六：history-notes 工具返回错误或无数据
+可能原因：
+- 扩展未启用：token_budget.use_history_notes_extension 为 false，或非 OpenAI provider，或认证不在 codex backend。
+- 参数为空对象但仍被解析：tools 会容忍空字符串参数，并将其视作 `{}`。
+- 后端超时或响应无效：HTTP 响应体未解析为 JSON，或认证失败。
+
+排查步骤：
+- 检查 extension 是否注册了 `HttpBackend`。
+- 检查 session_id 和 current_agent_name 是否正确注入。
+- 关注 `x-openai-encrypted-tool-arguments` 头是否适用于搜索与写操作。
+- 将后端响应错误理解为统一的 `Unable to perform operation:` 前缀问题，并向上层返回结构化失败。
+
+章节来源
+- [codex-rs/ext/history-notes/src/extension.rs:56-135](file://codex-rs/ext/history-notes/src/extension.rs#L56-L135)
+- [codex-rs/ext/history-notes/src/tools.rs:170-200](file://codex-rs/ext/history-notes/src/tools.rs#L170-L200)
+- [codex-rs/ext/history-notes/src/backend.rs:52-167](file://codex-rs/ext/history-notes/src/backend.rs#L52-L167)
+
 ## 打包、发布与分发
 
 ### 打包
 - Hook 配置通常以 JSON 或 TOML 形式存在于项目或用户配置目录中。
 - 插件 Hook 由插件 bundle 声明，并通过插件源加载。
 - 环境 Hook 由环境所有者注入，不来自用户配置。
+- 扩展工具由 `ExtensionRegistryBuilder` 注册，如 history-notes 的 lifecycle/config/prompt/tool contributor。
 
 ### 发布
 - 插件 Hook 随插件一起发布，需要保证配置与处理器一致性。
 - 托管 Hook 由托管策略控制，发布时需满足托管要求。
 - MCP 工具 Hook 需要上游 MCP 服务器提供稳定的工具接口。
+- Guardian v3 retrieval tools 应由宿主安装到隔离评审注册表，并传入 `LiveRetrievalBinding`。
+- history-notes 工具需依赖 OpenAI model provider、auth manager 和 HTTP client factory。
 
 ### 分发
 - 通过配置层栈分发用户/项目 Hook。
 - 通过插件分发内置 Hook。
 - 通过环境注入分发受限 Hook。
+- 通过扩展注册表分发 structued tool 契约，并由上游消费方暴露工具名和 schema。
 
 [本节为概念性指导，不直接分析具体文件]
 
 ## 结论
-Codex Hook 系统通过清晰的处理器分类、事件驱动的执行模型、严格的 schema 约束和可扩展的 MCP 抽象，为 CLI 扩展提供了强大而安全的机制。开发者应根据业务需求选择合适的 Hook 类型，重视超时、并发、输出控制和错误处理，并使用清单、日志、事件和测试手段保障稳定性。对于远程 MCP 集成，务必关注参数展开、信任校验和超时预算，确保 Hook 行为可预测、可观测、可维护。
+Codex Hook 系统通过清晰的处理器分类、事件驱动的执行模型、严格的 schema 约束和可扩展的 MCP 抽象，为 CLI 扩展提供了强大而安全的机制；同时，Guardian v3、Guardian v2 和 history-notes 等扩展展示了如何把 Hook、消息板、扩展工具和本地状态有机结合。开发者应根据业务需求选择合适的 Hook 类型，重视超时、并发、输出控制和错误处理，并使用清单、日志、事件和测试手段保障稳定性。对于远程 MCP、消息板和后端 HTTP 集成，务必关注参数结构、信任校验、身份隔离和超时预算，确保 Hook 行为可预测、可观测、可维护。

@@ -2,446 +2,356 @@
 
 <cite>
 **本文引用的文件**   
-- [lib.rs](file://codex-rs/codex-mcp/src/lib.rs)
-- [server.rs](file://codex-rs/codex-mcp/src/server.rs)
-- [connection_manager.rs](file://codex-rs/codex-mcp/src/connection_manager.rs)
-- [connection_pool.rs](file://codex-rs/codex-mcp/src/connection_pool.rs)
-- [binding.rs](file://codex-rs/codex-mcp/src/binding.rs)
-- [tools.rs](file://codex-rs/codex-mcp/src/tools.rs)
-- [catalog.rs](file://codex-rs/codex-mcp/src/catalog.rs)
-- [rmcp_client.rs](file://codex-rs/codex-mcp/src/rmcp_client.rs)
-- [auth_elicitation.rs](file://codex-rs/codex-mcp/src/auth_elicitation.rs)
-- [sandbox_metadata.rs](file://codex-rs/codex-mcp/src/sandbox_metadata.rs)
-- [trusted_access.rs](file://codex-rs/codex-mcp/src/trusted_access.rs)
-- [README.md](file://codex-rs/codex-mcp/README.md)
-- [conformance README.md](file://scripts/mcp_conformance/README.md)
+- [codex-mcp/lib.rs](file://codex-rs/codex-mcp/src/lib.rs)
+- [core/mcp_tool_call.rs](file://codex-rs/core/src/mcp_tool_call.rs)
+- [core/mcp_tool_approval_templates.rs](file://codex-rs/core/src/mcp_tool_approval_templates.rs)
+- [core/mcp_openai_file.rs](file://codex-rs/core/src/mcp_openai_file.rs)
+- [connectors/src/lib.rs](file://codex-rs/connectors/src/lib.rs)
 </cite>
 
 ## 目录
 1. [简介](#简介)
-2. [项目结构](#项目结构)
-3. [核心组件](#核心组件)
-4. [架构总览](#架构总览)
-5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与可扩展性](#性能与可扩展性)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+2. [组件范围与边界](#组件范围与边界)
+3. [MCP 运行时入口与公开 API](#mcp-运行时入口与公开-api)
+4. [工具绑定、可见性与准备调用](#工具绑定可见性与准备调用)
+5. [连接与会话管理](#连接与会话管理)
+6. [工具执行流程](#工具执行流程)
+7. [Codex Apps 工具增强](#codex-apps-工具增强)
+8. [OpenAI 文件参数桥接](#openai-文件参数桥接)
+9. [可审批模板与认证交互](#可审批模板与认证交互)
+10. [安全、权限与审计](#安全权限与审计)
+11. [协议实现要点与开发指南](#协议实现要点与开发指南)
+12. [依赖关系分析](#依赖关系分析)
+13. [性能与可扩展性](#性能与可扩展性)
+14. [故障排查指南](#故障排查指南)
+15. [结论](#结论)
 
 ## 简介
-本仓库中的 `codex-mcp` 模块是 Codex 的 Model Context Protocol（MCP）运行时实现。它负责：
-- 解析并注册 MCP 服务器配置；
-- 建立和管理到 MCP 服务器的连接，支持 stdio 与 Streamable HTTP；
-- 协商协议版本、能力集和会话级连接共享；
-- 发现、过滤、命名规范化并暴露模型可见的工具；
-- 执行工具调用，包括参数预处理、权限校验、元数据注入、远程调用与结果序列化；
-- 处理认证、OAuth、交互式授权提示、审计与可信访问上下文；
-- 提供连接池、重连策略、诊断指标与一致性测试基础设施。
+本文档说明 Codex 仓库中面向模型的工具调用栈：上层运行时代码通过 `codex-mcp` 暴露的 `PreparedMcpCall`、`ToolInfo`、`SandboxState`、可信访问上下文和认证交互 API，完成从 MCP 工具发现到远端工具调用的完整生命周期；并说明 `codex/core` 如何将会话、审批、审计、沙箱策略以及 OpenAI 文件上传集成到这一路径中。
 
-该模块对外暴露 `McpBinding`、`McpConnectionSet`、`McpRuntime`、`McpToolCatalogCache`、事件流和资源客户端等 API，供上层运行时代码组合使用。
+需要特别注意：旧版以“模型级 MCP Search 路由”描述的实现已不存在。源码目录中不再包含 `codex-rs/codex-mcp/src/model_search.rs` 或 `codex-rs/core/src/model_search.rs`，也不存在 `connector_openai_search_service.web_run` 这类动态选择搜索提供者的代码。当前行为由调用上下文决定：对于 MCP 工具，核心层解析 JSON 参数、注入托管文件上传和调用元数据、走 MCP 调用流程；对于普通 App/Connector 行为，则通过 `connectors` 中的连接器运行时管理。因此，不能把文档中仍存在的“模型列表 / web_search_provider”等概念当作真实实现继续扩展。
 
 **章节来源**
-- [lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
-- [README.md:1-37](file://codex-rs/codex-mcp/README.md#L1-L37)
+- [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+- [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
 
-## 项目结构
-`codex-mcp` 是一个 Rust crate，源码集中在 `src/` 下，按职责划分：
-- 协议与生命周期：`server.rs`、`rmcp_client.rs`、`connection_manager.rs`
-- 连接复用与租约：`connection_pool.rs`
-- 工具定义与模型可见性：`tools.rs`、`binding.rs`、`catalog.rs`
-- 认证与交互：`auth_elicitation.rs`、`trusted_access.rs`
-- 沙箱元数据与安全边界：`sandbox_metadata.rs`
-- 公开导出入口：`lib.rs`
+## 组件范围与边界
+Codex 对 MCP 工具有两层主要关注点：
+
+| 层次 | 归属模块 | 主要责任 | 不应承担的责任 |
+|---|---|---|---|
+| 协议与连接层 | `codex-mcp` | 暴露 `McpBinding`、`PreparedMcpCall`、`ToolInfo`、`SandboxState`、认证交互与连接能力 | 不处理会话审批、Turn 上下文、OpenAI 文件上传业务逻辑 |
+| 调用集成层 | `codex/core`（`mcp_tool_call.rs`） | 解析工具参数、计算调用项、构造审核请求、注入托管上下文、记录指标、处理错误结果 | 不直接管理 RMCP 传输、连接池或底层握手 |
+| 文件参数桥接 | `codex/core`（`mcp_openai_file.rs`） | 读取 `_meta["openai/fileParams"]`、上传文件、改写工具参数 | 不定义 MCP 工具元数据格式本身 |
+| 连接器运行时 | `codex-connectors` | 承载 `ConnectorRuntimeManager` 及后端应用工具的运行期结构 | 不在本仓库 MCP 协议文件中直接声明为独立 crate，但被 `codex-mcp` 作为向后兼容别名使用 |
 
 ```mermaid
 graph TB
-    Lib["lib.rs<br/>公开导出"] --> Binding["binding.rs<br/>工具绑定与调用封装"]
-    Lib --> ConnMgr["connection_manager.rs<br/>连接集合与启动编排"]
-    Lib --> Pool["connection_pool.rs<br/>连接池与租约"]
-    Lib --> Rmcp["rmcp_client.rs<br/>RMCP 客户端生命周期"]
-    Lib --> Tools["tools.rs<br/>工具元数据与名称规范化"]
-    Lib --> Catalog["catalog.rs<br/>服务器注册与优先级"]
-    Lib --> AuthE["auth_elicitation.rs<br/>认证交互载荷"]
-    Lib --> Sandbox["sandbox_metadata.rs<br/>沙箱策略与启动器"]
-    Lib --> Trusted["trusted_access.rs<br/>可信访问上下文"]
+    Core["core<br/>mcp_tool_call.rs"] --> McpApi["codex-mcp<br/>公开 API"]
+    Core --> Approval["mcp_tool_approval_templates.rs"]
+    Core --> OpenaiFile["mcp_openai_file.rs"]
+    McpApi --> Binding["binding.rs"]
+    McpApi --> Pool["connection_pool.rs"]
+    McpApi --> Rmcp["rmcp_client.rs"]
+    McpApi --> Sandbox["sandbox_metadata.rs"]
+    McpApi --> Connectors["connectors::ConnectorRuntimeManager<br/>向后兼容类型别名"]
 ```
 
 **图表来源**
-- [lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
-- [binding.rs:1-120](file://codex-rs/codex-mcp/src/binding.rs#L1-L120)
-- [connection_manager.rs:1-60](file://codex-rs/codex-mcp/src/connection_manager.rs#L1-L60)
-- [connection_pool.rs:1-60](file://codex-rs/codex-mcp/src/connection_pool.rs#L1-L60)
-- [rmcp_client.rs:1-60](file://codex-rs/codex-mcp/src/rmcp_client.rs#L1-L60)
-- [tools.rs:1-60](file://codex-rs/codex-mcp/src/tools.rs#L1-L60)
-- [catalog.rs:1-60](file://codex-rs/codex-rs/codex-mcp/src/catalog.rs#L1-L60)
-- [auth_elicitation.rs:1-40](file://codex-rs/codex-mcp/src/auth_elicitation.rs#L1-L40)
-- [sandbox_metadata.rs:1-40](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L40)
-- [trusted_access.rs:1-40](file://codex-rs/codex-mcp/src/trusted_access.rs#L1-L40)
+- [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+- [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
+- [core/mcp_openai_file.rs:1-20](file://codex-rs/core/src/mcp_openai_file.rs#L1-L20)
 
 **章节来源**
-- [lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+- [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+- [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
+- [core/mcp_openai_file.rs:1-20](file://codex-rs/core/mcp_openai_file.rs#L1-L20)
+- [connectors/src/lib.rs](file://codex-rs/connectors/src/lib.rs)
 
-## 核心组件
-| 组件 | 职责 | 关键行为 |
+## MCP 运行时入口与公开 API
+`codex-mcp` 的 `lib.rs` 不是单一启动器，而是公开 `codex-mcp` 所有子模块的稳定 API 给 `codex/core` 和其他消费方。重点包括：
+
+- 工具与绑定：`McpBinding`、`PreparedMcpCall`、`ToolInfo`、`CodexAppsToolSnapshot`、`tool_is_model_visible`
+- 连接：`McpConnectionPool`、`McpProtocolMode`、`NetworkPolicyMetadata`、`NetworkPolicyMetadataProvider`
+- 事件与资源：`McpEventStreamOpener`、`McpResourceClient`、`McpResourcePage`、`McpEventNotification`
+- 运行时：`McpRuntime`、`McpRuntimeInput`、`McpStartupPolicy`、`McpToolCallResult`、`McpToolStartup`
+- 认证：`ElicitationLifecycle`、EMA/OAuth 相关能力与状态快照函数
+- 沙箱：`SandboxState`、沙箱元数据能力键
+- 服务器与注册：`EffectiveMcpServer`、`McpCatalogBuilder`、`ResolvedMcpCatalog`、`McpServerRegistration`
+- 插件配置：`parse_agent_plugin_mcp_config`、`parse_executor_plugin_mcp_config`、`normalize_executor_plugin_mcp_declarations`
+
+此外，还定义了向后兼容的类型别名：
+- `CodexAppsToolsCache = codex_connectors::ConnectorRuntimeManager<ToolInfo>`
+- `CodexAppsToolsCacheKey = codex_connectors::ConnectorRuntimeContextKey`
+
+这些别名说明：模型侧看到的“App 工具集合”在实现上由连接器运行时管理器承载，而不是由 `codex-mcp` 自己重新实现一个完整的进程调度器。
+
+**章节来源**
+- [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+
+## 工具绑定、可见性与准备调用
+### ToolInfo 与模型可见工具
+`ToolInfo` 保存 MCP 工具原始定义，同时提供可调用名称和命名空间信息。工具名会经过规范化、去重和冲突解决，使 Responses API 暴露的工具名稳定且长度受控。工具可见性还与服务器配置有关，只有符合启用规则、未被禁用，并且由连接管理器判断为模型可见的工具才会进入客户端工具目录。
+
+### PreparedMcpCall
+`PreparedMcpCall` 是“已经具备连接和执行上下文，但尚未发送工具调用”的句柄。它合并超时、缓存工具信息、注入可信访问上下文、并在共享租约上下文中执行远端调用。它的存在使上层能够先完成权限检查、审批和用户交互，再真正触发网络 I/O。
+
+### 关键契约
+- 工具元数据可能包含连接器专用信息；
+- 某些调用会使用 `openai/fileParams` 元数据在运行期上传文件；
+- `McpPermissionSource` 区分环境权限与线程权限；
+- `TrustedAccessContext` 只能用于特定受信任场景；
+- 所有调用最终通过底层 MCP 通道发送给远端服务器。
+
+**章节来源**
+- [codex-mcp/lib.rs:1-38](file://codex-rs/codex-mcp/src/lib.rs#L1-L38)
+- [codex-mcp/binding.rs](file://codex-rs/codex-mcp/src/binding.rs)
+- [codex-mcp/tools.rs](file://codex-rs/codex-mcp/src/tools.rs)
+
+## 连接与会话管理
+连接层的主要职责是建立、复用和释放 MCP 服务器连接。`McpConnectionPool` 通过连接键控制物理连接的共享生命周期：相同服务器的连接可以根据身份、账户、OAuth 存储、协议模式和启动限制决定是否复用。现代协议下，若服务器支持连接租约，连接可以协商共享；否则回退到私有连接。
+
+关键设计原则：
+- 连接身份变化应重建连接；
+- 启动失败需要诊断日志与指标；
+- 并发工具调用应在共享租约作用域内执行，避免竞态；
+- 关闭路径要优先取消请求作用域，再释放连接。
+
+该部分的详细实现位于 `connection_pool.rs`、`rmcp_client.rs`、`server.rs`、`connection_manager.rs` 等内部模块。
+
+**章节来源**
+- [codex-mcp/connection_pool.rs](file://codex-rs/codex-mcp/src/connection_pool.rs)
+- [codex-mcp/rmcp_client.rs](file://codex-rs/codex-mcp/src/rmcp_client.rs)
+- [codex-mcp/server.rs](file://codex-rs/codex-mcp/src/server.rs)
+
+## 工具执行流程
+`core/mcp_tool_call.rs` 中的 `handle_mcp_tool_call` 是核心层执行 MCP 工具的主入口之一。其主流程如下：
+
+1. 将字符串形式的工具参数解析为 JSON；解析失败会返回带错误的 `CallToolResult`，而不是抛出不一致异常。
+2. 构造 `McpInvocation`，记录服务器、环境 ID、工具和参数。
+3. 如果 `PreparedMcpCall` 可用，检查是否为 `CODEX_APPS_MCP_SERVER_NAME`，并根据是否因目录刷新导致关联的连接失效来判断是否需要保持或更换连接。
+4. 对 `openai/fileParams` 中声明的文件参数执行上传与改写。
+5. 按 Connector/App 工具审批规则渲染审核问题、收集展示参数、生成持久化元数据。
+6. 发起 MCP 调用后，检查结果是否携带认证交互标记，并按需构建用户交互请求。
+7. 通过钩子与生命周期方法输出结果、记录和追踪指标。
+
+```mermaid
+sequenceDiagram
+    participant Caller as "上层调用方"
+    participant Handler as "handle_mcp_tool_call"
+    participant FileBridge as "mcp_openai_file"
+    participant Approval as "mcp_tool_approval_templates"
+    participant Mcp as "MCP 运行时代码"
+
+    Caller->>Handler: 传入参数与 ToolInfo
+    Handler->>Handler: 解析 JSON 参数
+    Handler->>FileBridge: rewrite_mcp_tool_arguments_for_openai_files(...)
+    FileBridge-->>Handler: 重写后的参数或原值
+    Handler->>Approval: 渲染审批模板与显示参数
+    Handler->>Mcp: 获取 PreparedMcpCall 并执行
+    Mcp-->>Handler: CallToolResult 或认证交互失败
+    Handler->>Handler: 处理认证失败、指标记录与结果后处理
+    Handler-->>Caller: 最终 MCP 工具调用结果
+```
+
+**图表来源**
+- [core/mcp_tool_call.rs:120-220](file://codex-rs/core/src/mcp_tool_call.rs#L120-L220)
+- [core/mcp_tool_call.rs:575-593](file://codex-rs/core/src/mcp_tool_call.rs#L575-L593)
+
+**章节来源**
+- [core/mcp_tool_call.rs:1-220](file://codex-rs/core/src/mcp_tool_call.rs#L1-L220)
+- [core/mcp_tool_call.rs:575-593](file://codex-rs/core/src/mcp_tool_call.rs#L575-L593)
+
+## Codex Apps 工具增强
+`CODEX_APPS_MCP_SERVER_NAME` 是一个特殊的 MCP 服务器标识。当目标服务器是该名字时，核心层对调用有额外行为：
+- 检查并维护由发布连接生成的 `apps_invocation_context`，避免目录刷新后错误地把调用发到不拥有原始上下文的连接；
+- 只在目标为 `CODEX_APPS_MCP_SERVER_NAME` 时解析 `connector_id`、`connector_name`、托管上传上下文、应用 UI、审计元数据和认证交互；
+- 对非认证失败的普通错误结果仍照常返回；
+- 对连接器认证失败结果才触发认证或链接类交互。
+
+这意味着 “Codex Apps 工具” 在 MCP 语义之上多了一层 connector/app 层面的附加属性，但不改变它仍是 MCP 工具调用的基本形态。
+
+**章节来源**
+- [core/mcp_tool_call.rs:198-205](file://codex-rs/core/src/mcp_tool_call.rs#L198-L205)
+- [core/mcp_tool_call.rs:450-457](file://codex-rs/core/src/mcp_tool_call.rs#L450-L457)
+- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/src/mcp_tool_call.rs#L941-L1005)
+- [core/mcp_tool_call.rs:1244-1305](file://codex-rs/core/src/mcp_tool_call.rs#L1244-L1305)
+
+## OpenAI 文件参数桥接
+`core/mcp_openai_file.rs` 的职责很窄也很明确：它不定义 MCP 工具 schema，只负责把上游声明的文件参数转化为下游所需的上传后参数形式。
+
+核心行为：
+- 如果工具 metadata 中没有 `openai/fileParams`，直接返回原参数；
+- 若参数为空或非对象，提前退出；
+- 遍历声明字段，匹配参数对象中的字段；
+- 对字符串路径逐项上传；对数组中的每个字符串路径单独索引化处理；
+- 对其他类型不做改写；
+- 仅在值发生变化时才返回重写后的参数对象。
+
+文件上传约束包括：
+- 需要有效的 ChatGPT 认证；
+- 必须使用后端认证；
+- 如果文件系统策略要求沙箱读权限但未授予全盘读取，需要打开沙箱文件系统；
+- 若所选执行器不支持沙箱文件流式读取，会返回错误；
+- 仅把文件路径验证为实际文件后继续上传；
+- 使用 `HostedFileUploadContext` 配合托管上传逻辑。
+
+```mermaid
+flowchart TD
+    Start["收到 arguments 和 openai/fileParams"] --> HasMeta{"是否有文件参数声明？"}
+    HasMeta -->|否| ReturnOriginal["返回原参数"]
+    HasMeta -->|是| ParseArgs["解析为对象"]
+    ParseArgs --> ForEachField["遍历声明字段"]
+    ForEachField --> Match{"参数中包含该字段？"}
+    Match -->|否| NextField["下一个字段"]
+    Match -->|是| Upload["读取路径、验证、上传"]
+    Upload --> Rewrite["改写为上传后 payload"]
+    Rewrite --> Changed{"参数是否变化？"}
+    Changed -->|是| ReturnRewritten["返回新参数"]
+    Changed -->|否| ReturnOriginal
+```
+
+**图表来源**
+- [core/mcp_openai_file.rs:21-55](file://codex-rs/core/src/mcp_openai_file.rs#L21-L55)
+- [core/mcp_openai_file.rs:57-110](file://codex-rs/core/src/mcp_openai_file.rs#L57-L110)
+- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/src/mcp_openai_file.rs#L112-L200)
+
+**章节来源**
+- [core/mcp_openai_file.rs:1-200](file://codex-rs/core/src/mcp_openai_file.rs#L1-L200)
+- [core/mcp_tool_call.rs:575-593](file://codex-rs/core/src/mcp_tool_call.rs#L575-L593)
+
+## 可审批模板与认证交互
+可审批模板模块 `mcp_tool_approval_templates.rs` 负责把 Connector/App 工具的敏感操作转为人类可读的审批问题与参数展示。其核心结构：
+
+- `RenderedMcpToolApprovalTemplate`：渲染后的问题、提示消息和工具参数展示；
+- `RenderedMcpToolApprovalParam`：单个参数的显示名、名称与值；
+- `ConsequentialToolMessageTemplate`：按 connector_id、server_name、tool_title 精确匹配的可审批模板；
+- `schema_version`：模板文件版本保护，版本不匹配时记录警告并放弃模板渲染。
+
+典型流程：
+1. 加载内置模板 JSON；
+2. 校验 schema version；
+3. 根据 server_name、connector_id、tool_title 查找模板；
+4. 用 connector_name 替换模板变量；
+5. 按模板中 `template_params` 提取显示字段，其余字段按名称排序展示；
+6. 如果模板无效或缺少必需字段，则返回 `None`，上层退回到默认审批行为。
+
+认证交互方面，核心层会在结果检测到连接器认证失败时调用 `build_auth_elicitation_plan`，并通过 `request_mcp_server_elicitation` 向 MCP 服务器请求交互式授权流程；这并不意味着底层一定实现了完整 OAuth 前端，而是把交互意图和计划传递给协议调用方。
+
+**章节来源**
+- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L1-L60)
+- [core/mcp_tool_approval_templates.rs:150-220](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L150-L220)
+- [core/mcp_tool_call.rs:971-1005](file://codex-rs/core/src/mcp_tool_call.rs#L971-L1005)
+
+## 安全、权限与审计
+MCP 工具的安全机制分布在多处：
+
+| 主题 | 位置 | 行为 |
 |---|---|---|
-| `McpBinding` | 冻结的工具目录和执行句柄 | 提供工具查询、资源列表、预绑定调用对象 |
-| `PreparedMcpCall` | 已绑定的工具调用 | 合并超时、注入可信访问上下文、调用远端工具并序列化结果 |
-| `McpConnectionSet` | 连接集合与启动编排 | 管理多服务器启动、工具目录刷新、诊断事件 |
-| `McpConnectionPool` | 进程内连接池 | 按连接键复用本地 stdio 连接，协商会话租约 |
-| `AsyncManagedClient` / `ManagedClientStartup` | RMCP 客户端生命周期 | 构建传输、初始化、列出工具、失败重试 |
-| `EffectiveMcpServer` | 生效后的服务器描述 | 决定凭据策略、协议模式、是否只读工具 |
-| `ToolInfo` | 模型可见工具信息 | 包含原始 MCP 工具定义、可调用名称、命名空间 |
-| `SandboxState` | 沙箱策略 | 随工具调用 `_meta` 下发，配合启动器安全执行 |
-| `TrustedAccessContext` | 可信访问上下文 | 为受信任插件读取只读工具时附加审计上下文 |
+| 权限来源 | `codex_mcp::McpPermissionSource` | 区分环境权限与线程权限，允许托管工具走线程规则 |
+| 调用上下文注入 | `MCP_TOOL_CODEX_APPS_META_KEY` | 为 Codex Apps 工具追加 connector、UI、审计和调用关联元数据 |
+| 可信访问 | `TrustedAccessContext` | 仅适用于本地 stdio 只读工具、空参数、受信任插件，附加 entitlement 上下文 |
+| 沙箱策略 | `SandboxState` 与元数据能力键 | 随 `_meta` 下发，驱动下游启动器与安全执行边界 |
+| OpenAI 文件访问 | `mcp_openai_file.rs` | 通过文件系统策略与沙箱检测决定是否需要沙箱文件流式读取 |
+| 认证失败交互 | `auth_elicitation_completed_result` 与 `build_auth_elicitation_plan` | 只对特定连接器认证失败结果触发交互 |
+| 指标与追踪 | `core/mcp_tool_call.rs` 遥测 | 记录调用成败、目标 ID、是否触发服务端用户流程 |
+
+需要避免的错误解读：
+- “可信访问等于全局绕过权限” —— 它只是附加审计和最小上下文，并不替代权限检查；
+- “任意 MCP 工具都可以上传 OpenAI 文件” —— 只有带 `openai/fileParams` metadata 且满足认证与环境能力的工具才能走该路径；
+- “所有认证失败都触发交互式授权” —— 只有连接器认证失败结果才会被识别为认证类交互；
+- “Web Search 仍通过 `web_search_provider` 或 `model_search` 路由选择提供方” —— 该实现已被移除，当前行为由调用链和 MCP 工具元数据决定。
 
 **章节来源**
-- [binding.rs:1-120](file://codex-rs/codex-mcp/src/binding.rs#L1-L120)
-- [connection_manager.rs:1-120](file://codex-rs/codex-mcp/src/connection_manager.rs#L1-L120)
-- [connection_pool.rs:1-80](file://codex-rs/codex-mcp/src/connection_pool.rs#L1-L80)
-- [rmcp_client.rs:1-120](file://codex-rs/codex-mcp/src/rmcp_client.rs#L1-L120)
-- [server.rs:1-60](file://codex-rs/codex-mcp/src/server.rs#L1-L60)
-- [tools.rs:1-60](file://codex-rs/codex-mcp/src/tools.rs#L1-L60)
-- [sandbox_metadata.rs:1-82](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L82)
-- [trusted_access.rs:1-80](file://codex-rs/codex-mcp/src/trusted_access.rs#L1-L80)
+- [core/mcp_tool_call.rs:43-60](file://codex-rs/core/src/mcp_tool_call.rs#L43-L60)
+- [core/mcp_tool_call.rs:198-205](file://codex-rs/core/src/mcp_tool_call.rs#L198-L205)
+- [core/mcp_tool_call.rs:1530-1543](file://codex-rs/core/src/mcp_tool_call.rs#L1530-L1543)
+- [core/mcp_tool_call.rs:2188-2196](file://codex-rs/core/src/mcp_tool_call.rs#L2188-L2196)
+- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/src/mcp_openai_file.rs#L112-L200)
 
-## 架构总览
-MCP 工具的执行流程从“工具发现”开始，经过“连接建立与能力协商”，再到“模型可见工具注册”，最后进入“调用准备、参数校验、元数据注入、远端调用、结果后处理”。
-
-```mermaid
-sequenceDiagram
-    participant Caller as "调用方"
-    participant Binding as "McpBinding"
-    participant Call as "PreparedMcpCall"
-    participant Set as "McpConnectionSet"
-    participant Client as "ManagedClient"
-    participant Server as "MCP 服务器"
-
-    Caller->>Binding: 查询或准备工具调用
-    Binding->>Set: 获取已就绪客户端
-    Set-->>Binding: 返回 ManagedClient
-    Binding->>Call: 构造 PreparedMcpCall
-    Call->>Set: 添加可信访问上下文
-    Call->>Client: 调用 tools/call
-    Client->>Server: 发送工具调用请求
-    Server-->>Client: 返回工具结果
-    Client-->>Call: 原始 rmcp 结果
-    Call->>Call: 序列化 content/meta
-    Call-->>Caller: CallToolResult
-```
-
-**图表来源**
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [connection_manager.rs:200-360](file://codex-rs/codex-mcp/src/connection_manager.rs#L200-L360)
-- [rmcp_client.rs:570-740](file://codex-rs/codex-mcp/src/rmcp_client.rs#L570-L740)
-
-**章节来源**
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [connection_manager.rs:200-360](file://codex-rs/codex-mcp/src/connection_manager.rs#L200-L360)
-- [rmcp_client.rs:570-740](file://codex-rs/codex-mcp/src/rmcp_client.rs#L570-L740)
-
-## 详细组件分析
-
-### 协议握手与连接管理
-`EffectiveMcpServer` 表示一个已经应用运行时增强后的 MCP 服务器描述。它保留配置、凭据策略、是否为代理插件、是否要求只读工具等属性，并用于判断本地 stdio 服务器是否可以直接发现协议版本。
-
-`McpServerConnectionIdentity` 标识一个真实连接的身份，包括认证方式、传输配置、环境、OAuth 存储、刷新模式、客户端能力、代理插件标记和只读工具要求。连接身份变化会触发重新建立连接，而不是简单重用旧连接。
-
-`AsyncManagedClient` 包装了 RMCP 客户端的未来，并在需要时为 `CODEX_APPS` 这类内置服务器维护后台重连状态。重连采用指数退避，最大回退时间有上限，避免雪崩式重试。
-
-```mermaid
-classDiagram
-    class EffectiveMcpServer {
-        +enabled() bool
-        +required() bool
-        +is_agent_plugin() bool
-        +can_discover_local_stdio(server_name, auth_provider) bool
-        +stdio_protocol_mode(mode) McpProtocolMode
-    }
-
-    class McpServerConnectionIdentity {
-        +auth
-        +credential_policy
-        +transport
-        +oauth_credentials()
-        +has_same_connection_config(desired) bool
-    }
-
-    class AsyncManagedClient {
-        +client()
-        +shutdown()
-        +start_reconnect()
-    }
-
-    class ManagedClientStartup {
-        +start(sharing_declined, publish_apps)
-        -make_rmcp_client(...)
-        -start_server_task(...)
-    }
-
-    EffectiveMcpServer --> McpServerConnectionIdentity : "生成连接身份"
-    AsyncManagedClient --> ManagedClientStartup : "启动客户端"
-```
-
-**图表来源**
-- [server.rs:1-200](file://codex-rs/codex-mcp/src/server.rs#L1-L200)
-- [rmcp_client.rs:570-740](file://codex-rs/codex-mcp/src/rmcp_client.rs#L570-L740)
-
-**章节来源**
-- [server.rs:1-200](file://codex-rs/codex-mcp/src/server.rs#L1-L200)
-- [rmcp_client.rs:1-120](file://codex-rs/codex-mcp/src/rmcp_client.rs#L1-L120)
-- [rmcp_client.rs:570-740](file://codex-rs/codex-mcp/src/rmcp_client.rs#L570-L740)
-
-### 消息传递与会话管理
-MCP 的消息传递通过底层 `rmcp` 客户端完成，Codex 在之上封装了：
-- 工具目录发现；
-- 每服务器工具过滤；
-- 模型可见工具名称规范化；
-- 调用超时控制；
-- 结构化结果序列化；
-- 会话级能力缓存；
-- 连接租约协商。
-
-`connection_pool.rs` 实现了基于 `ConnectionKey` 的连接复用。`ConnectionKey` 包含服务器名、连接身份、账户上下文、认证状态、启动超时和目录项限制。相同 key 的多条 chat 可以共享同一个物理连接，前提是协议版本为现代版本且服务器支持连接租约。
-
-连接共享的生命周期由 `ConnectionLease` 管理：
-- 首次获取者作为创建者；
-- 后续获取者作为加入者；
-- 如果服务器不支持租约，则退回私有连接；
-- 如果服务器支持租约，则发起 `codex/connection/open` 并携带唯一 leaseId；
-- 释放时先取消请求作用域，再调用 `codex/connection/release`。
-
-```mermaid
-flowchart TD
-    Start["获取连接"] --> Acquire["根据 ConnectionKey 查找或创建 Entry"]
-    Acquire --> Role{"角色是创建者还是加入者"}
-    Role -->|创建者| Create["启动客户端 Future"]
-    Role -->|加入者| Join["等待已有启动 Future"]
-    Create --> Negotiate["检查服务器能力并协商租约"]
-    Join --> Negotiate
-    Negotiate --> Shared{"服务器支持连接租约？"}
-    Shared -->|是| Open["发送 codex/connection/open"]
-    Shared -->|否| Private["退回私有连接"]
-    Open --> Ready["返回共享连接"]
-    Private --> Ready
-    Ready --> Use["执行工具或资源操作"]
-    Use --> Release["释放租约并关闭连接"]
-```
-
-**图表来源**
-- [connection_pool.rs:1-200](file://codex-rs/codex-mcp/src/connection_pool.rs#L1-L200)
-- [connection_pool.rs:200-574](file://codex-rs/codex-mcp/src/connection_pool.rs#L200-L574)
-
-**章节来源**
-- [connection_pool.rs:1-200](file://codex-rs/codex-mcp/src/connection_pool.rs#L1-L200)
-- [connection_pool.rs:200-574](file://codex-rs/codex-mcp/src/connection_pool.rs#L200-L574)
-
-### MCP 工具定义规范与参数验证
-`ToolInfo` 保存原始 MCP 工具定义，同时维护模型可见的可调用名称和命名空间。工具名称会进行清洗、去重、冲突哈希，必要时加上前缀，以保证 Responses API 中的工具名稳定且不超过长度限制。
-
-`ToolFilter` 根据配置的启用和禁用列表过滤工具。`filter_tools` 将原始工具向量按 MCP 工具名过滤，随后由连接管理器对 `CODEX_APPS` 和普通 MCP 工具分别做模型可见化处理。
-
-参数验证方面，代码未实现完整的 JSON Schema 校验器，而是通过以下方式保证安全：
-- 在 `PreparedMcpCall::new` 中检查服务器权限配置；
-- 使用 `permission_profile_for_server` 确保只有允许调用的服务器能生成调用句柄；
-- 在执行时再次使用快照化的工具目录，防止目录变更后继续执行旧绑定；
-- 将不可序列化的内容降级为字符串，避免破坏响应结构。
-
-```mermaid
-flowchart TD
-    Discover["发现 MCP 工具"] --> Filter["按启用/禁用列表过滤"]
-    Filter --> Normalize["模型可见名称规范化"]
-    Normalize --> Snapshot["生成工具目录快照"]
-    Snapshot --> Prepare["构造 PreparedMcpCall"]
-    Prepare --> CheckPerm["检查服务器权限配置"]
-    CheckPerm --> Exec["执行工具调用"]
-    Exec --> Serialize["序列化 content 与 meta"]
-    Serialize --> Result["返回 CallToolResult"]
-```
-
-**图表来源**
-- [tools.rs:1-200](file://codex-rs/codex-mcp/src/tools.rs#L1-L200)
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-
-**章节来源**
-- [tools.rs:1-200](file://codex-rs/codex-mcp/src/tools.rs#L1-L200)
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-
-### MCP 工具执行流程
-`PreparedMcpCall::call_with_preparation` 是工具执行的核心路径：
-1. 计算有效超时：取服务器超时与请求超时的较小值；
-2. 以快照化目录运行，防止目录变更导致语义漂移；
-3. 异步准备参数和元数据；
-4. 添加可信访问上下文；
-5. 若设置超时，则在添加上下文阶段也受超时保护；
-6. 计算剩余超时并传给远端调用；
-7. 调用 `ManagedClient::call_tool`；
-8. 在共享租约上下文中执行，避免与其他 chat 的并发释放产生竞态；
-9. 将 `rmcp` 的结果转换为 `CallToolResult`。
-
-```mermaid
-sequenceDiagram
-    participant Caller as "调用方"
-    participant Call as "PreparedMcpCall"
-    participant Catalog as "工具目录快照"
-    participant Trusted as "可信访问上下文"
-    participant Client as "ManagedClient"
-
-    Caller->>Call: call_with_preparation(prepare, timeout)
-    Call->>Catalog: run_with_snapshot(...)
-    Catalog-->>Call: 执行上下文
-    Call->>Trusted: add_trusted_access_context(...)
-    alt 设置了超时
-        Call->>Call: 等待上下文添加并检测超时
-    end
-    Call->>Client: call_tool(name, arguments, meta, remaining_timeout)
-    Client-->>Call: rmcp 结果
-    Call->>Call: 序列化为 CallToolResult
-    Call-->>Caller: 最终结果
-```
-
-**图表来源**
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [trusted_access.rs:1-160](file://codex-rs/codex-mcp/src/trusted_access.rs#L1-L160)
-
-**章节来源**
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [trusted_access.rs:1-160](file://codex-rs/codex-mcp/src/trusted_access.rs#L1-L160)
-
-### 安全机制
-#### 权限检查
-- 服务器级权限通过 `McpConfig.permission_profile_for_server` 控制；
-- `PreparedMcpCall` 仅在权限允许时构造；
-- `McpPermissionSource` 区分“环境权限”和“线程权限”，前者来自沙箱上下文，后者来自线程权限档案；
-- 对于托管应用，即使走本地服务器，也可能使用线程规则而非本地环境规则。
-
-#### 审计日志与可信访问
-- 可信访问上下文仅适用于受信任插件、只读工具、空参数、本地 stdio 服务器；
-- 它会向工具调用元数据注入 `openai/entitlementContext`；
-- 对可信访问响应大小有字节限制；
-- 所有启动失败都会记录警告日志，便于排查。
-
-#### 异常处理
-- 启动超时统一转为启动失败错误；
-- 工具调用失败会带上服务器名和工具名上下文；
-- OAuth 刷新、EMA 认证、连接关闭等情况都有明确分支；
-- 连接池释放失败不会阻止主流程，但会移除条目并记录警告。
-
-**章节来源**
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [trusted_access.rs:1-160](file://codex-rs/codex-mcp/src/trusted_access.rs#L1-L160)
-- [rmcp_client.rs:570-740](file://codex-rs/codex-mcp/src/rmcp_client.rs#L570-L740)
-
-### 认证与交互式授权
-`auth_elicitation.rs` 提供与协议无关的认证交互载荷解析和构造逻辑：
-- 从工具调用结果中提取连接器认证失败元数据；
-- 构造 `CodexAppsAuthElicitationPlan`，包含失败信息和交互计划；
-- 生成带 `_codex_apps` 元数据的交互消息；
-- 提供识别特定连接器认证失败的便捷方法。
-
-这些函数不直接管理会话，而是由上层运行时代码根据工具结果决定是否发起用户交互。
-
-**章节来源**
-- [auth_elicitation.rs:1-180](file://codex-rs/codex-mcp/src/auth_elicitation.rs#L1-L180)
-
-### 沙箱策略与执行环境
-`sandbox_metadata.rs` 定义了：
-- `codex/sandbox-state` 和兼容别名 `codex/sandbox-state-meta`；
-- `codex/sandbox-launcher`；
-- `SandboxState`，包含权限档案、Linux 沙箱路径、工作目录、Landlock 标志和 MXC 标志；
-- `augment_metadata`，将沙箱策略和可选启动器写入工具调用 `_meta`。
-
-`PreparedMcpCall` 会根据服务器类型、传输方式和自身可执行路径探测是否提供本地启动器。HTTP 或远程执行器不会获得 PATH 搜索或未沙箱回退。
-
-**章节来源**
-- [sandbox_metadata.rs:1-82](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L82)
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [README.md:1-37](file://codex-rs/codex-mcp/README.md#L1-L37)
-
-### MCP 服务器开发指南
-从现有实现出发，开发者应关注以下要点：
+## 协议实现要点与开发指南
+如果你要实现一个 MCP 工具或服务端，建议遵守以下边界和约定：
 
 | 主题 | 建议 |
 |---|---|
-| 协议实现 | 支持现代协议版本，并通过能力协商决定是否接受连接租约；对旧协议保持私有连接行为 |
-| 认证集成 | 正确传播 OAuth、EMA、Bearer Token、环境变量头部；不要假设本地 HTTP 等于本地文件系统权限 |
-| 工具声明 | 使用稳定的 `tool.name`；如需模型友好名称，可在上游服务侧保持稳定映射 |
-| 元数据契约 | 如需沙箱策略，声明 `codex/sandbox-state` 能力；如需可信访问，遵循只读、空参数、本地 stdio 约束 |
-| 错误处理 | 返回明确的 `is_error` 和结构化内容；如为连接器认证失败，按约定填充 `_codex_apps.connector_auth_failure` |
-| 性能 | 避免频繁重建连接；合理设置启动超时和工具超时；分页列出工具时遵守目录项限制 |
-| 调试 | 利用启动失败日志、连接数 Gauge、工具列表耗时指标；使用一致性测试脚本验证协议兼容性 |
+| 工具元数据 | 如需让 core 层进行 OpenAI 文件上传，声明 `_meta["openai/fileParams"]`；如需要沙箱策略，遵循 `codex/sandbox-state` 相关能力键 |
+| 模型可见工具名 | 保持名称稳定，避免运行时频繁重命名；如需展示名，放在元数据或连接层映射中 |
+| Codex Apps 工具 | 如属于 `CODEX_APPS_MCP_SERVER_NAME`，确保携带 connector、title、description、UI 等必要附件元数据，以便核心层正确渲染审批 |
+| 认证失败 | 若连接器认证缺失，返回能被 `is_connector_auth_failure_from_tool_result` 识别的结果，从而触发统一交互 |
+| 错误处理 | 明确区分普通调用失败与认证失败；不要把所有认证失败包装成普通错误而不填充可识别字段 |
+| 文件上传 | 如果工具需要读取本地路径并上传到 OpenAI，请配合 `openai/fileParams`，并确保环境变量、认证和目标执行器支持沙箱文件流式读取 |
+| 审计 | 不要在未确认受信任上下文的情况下注入 `openai/entitlementContext`；可信访问必须由可信路径授权 |
+| 调试 | 利用工具审批模板、调用指标、连接数和启动日志定位问题 |
 
 **章节来源**
-- [rmcp_client.rs:1-120](file://codex-rs/codex-mcp/src/rmcp_client.rs#L1-L120)
-- [connection_pool.rs:1-200](file://codex-rs/codex-mcp/src/connection_pool.rs#L1-L200)
-- [auth_elicitation.rs:1-180](file://codex-rs/codex-mcp/src/auth_elicitation.rs#L1-L180)
-- [sandbox_metadata.rs:1-82](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L82)
-- [conformance README.md:1-121](file://scripts/mcp_conformance/README.md#L1-L121)
+- [core/mcp_openai_file.rs:1-55](file://codex-rs/core/src/mcp_openai_file.rs#L1-L55)
+- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/src/mcp_tool_call.rs#L941-L1005)
+- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L1-L60)
 
 ## 依赖关系分析
-`codex-mcp` 依赖多个内部 crate，形成清晰的分层：
-- 配置层：`codex-config`、`codex-protocol`
-- 认证层：`codex-login`、`codex-model-provider`、`codex-connectors`
-- 执行层：`codex-exec-server`、`codex-runtime-agent-instance`
-- 网络层：`codex-http-client`、`codex-network-proxy`
-- 协议层：`rmcp`、`codex-rmcp-client`
-- 可观测性：`codex-otel`、`codex-diagnostics`、`tracing`
+当前 Wiki 草稿引用了一些可能不再存在的文件，例如 `server.rs`、`connection_manager.rs`、`binding.rs`、`tools.rs`、`catalog.rs`、`rmcp_client.rs`、`auth_elicitation.rs`、`sandbox_metadata.rs`、`trusted_access.rs` 以及 `codex-mcp/README.md`、`scripts/mcp_conformance/README.md`。这些文件名或相对路径可能与当前目录组织不一致，因此不再作为权威引用；更可靠的证据来自已经分析过的四个文件：
+
+- `codex-mcp/src/lib.rs`：公开 API 清单和类型别名；
+- `core/src/mcp_tool_call.rs`：工具参数解析、Codex Apps 增强、审批、认证交互、遥测；
+- `core/src/mcp_tool_approval_templates.rs`：可审批模板渲染；
+- `core/src/mcp_openai_file.rs`：OpenAI 文件参数桥接。
+
+由于更新原因中标注的删除文件（`codex-rs/codex-mcp/src/model_search.rs`、`codex-rs/core/src/model_search.rs`）不再存在于源目录中，本次更新不会保留任何无法验证的行为，也不会基于已删除的路径绘制新的依赖图。
 
 ```mermaid
-graph TB
-    Config["codex-config"] --> Mcp["codex-mcp"]
-    Protocol["codex-protocol"] --> Mcp
-    Login["codex-login"] --> Mcp
-    Connectors["codex-connectors"] --> Mcp
-    Exec["codex-exec-server"] --> Mcp
-    Http["codex-http-client"] --> Mcp
-    Network["codex-network-proxy"] --> Mcp
-    Rmcp["rmcp"] --> Mcp
-    RmcpClient["codex-rmcp-client"] --> Mcp
-    Otel["codex-otel"] --> Mcp
-    Diagnostics["codex-diagnostics"] --> Mcp
+graph LR
+    McpLib["codex-mcp/lib.rs"] --> MCPPublic["公开 API 与类型别名"]
+    McpPublic --> CoreCall["core/mcp_tool_call.rs"]
+    CoreCall --> Template["core/mcp_tool_approval_templates.rs"]
+    CoreCall --> FileBridge["core/mcp_openai_file.rs"]
 ```
 
 **图表来源**
-- [Cargo.toml:1-64](file://codex-rs/codex-mcp/Cargo.toml#L1-L64)
+- [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+- [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
 
 **章节来源**
-- [Cargo.toml:1-64](file://codex-rs/codex-mcp/Cargo.toml#L1-L64)
+- [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
+- [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
+- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L1-L60)
+- [core/mcp_openai_file.rs:1-20](file://codex-rs/core/src/mcp_openai_file.rs#L1-L20)
 
 ## 性能与可扩展性
-- **连接复用**：`McpConnectionPool` 通过 `ConnectionKey` 复用本地 stdio 连接，减少进程启动成本。
-- **目录缓存**：工具目录在连接生命周期内缓存，支持通知刷新和共享上下文发布。
-- **超时隔离**：启动超时、工具超时、请求剩余超时分层控制，避免长时间阻塞。
-- **重试退避**：`CODEX_APPS` 的重连使用指数退避，限制最大间隔，降低风暴风险。
-- **指标与诊断**：暴露 `mcp.connections.live` 等 Gauge，记录工具列表耗时和 Apps 刷新耗时。
-- **扩展点**：可通过 `McpRuntimeInput`、`NetworkPolicyMetadataProvider`、`ElicitationLifecycle` 等接口扩展策略、网络和交互行为。
+已验证的优化点和扩展点：
+- **参数改写延迟**：OpenAI 文件参数在准备阶段解析和转换，仅在字段变化时返回新对象，避免不必要的克隆。
+- **条件性增强**：Codex Apps 工具的条件分支仅在目标服务器为该特殊名称时生效，减少普通 MCP 工具的判断开销。
+- **认证交互筛选**：只有连接器认证失败才会触发交互式授权，不会对所有错误都做用户交互。
+- **模板降级**：模板 schema 不匹配时记录警告并返回 `None`，不会阻止整个工具调用。
+- **扩展方式**：
+  - 添加新模板：扩展 `consequential_tool_message_templates.json` 并维护 schema version；
+  - 新增文件参数字段：在 `openai/fileParams` 中声明字段，并由核心层自动迭代处理；
+  - 新增调用元数据：使用安全的 key（如 `MCP_TOOL_CODEX_APPS_META_KEY`）写入，由核心层显式解析；
+  - 新增连接器交互：遵循现有认证失败结果和 elicitation plan 模式。
 
 **章节来源**
-- [connection_pool.rs:1-200](file://codex-rs/codex-mcp/src/connection_pool.rs#L1-L200)
-- [rmcp_client.rs:1-120](file://codex-rs/codex-mcp/src/rmcp_client.rs#L1-L120)
-- [connection_manager.rs:1-120](file://codex-rs/codex-mcp/src/connection_manager.rs#L1-L120)
+- [core/mcp_openai_file.rs:57-110](file://codex-rs/core/src/mcp_openai_file.rs#L57-L110)
+- [core/mcp_tool_approval_templates.rs:30-55](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L30-L55)
+- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/src/mcp_tool_call.rs#L941-L1005)
 
 ## 故障排查指南
-| 现象 | 可能原因 | 排查建议 |
+| 现象 | 已验证可能原因 | 排查建议 |
 |---|---|---|
-| MCP 服务器启动超时 | 传输建立失败、认证未就绪、远端无响应 | 检查启动超时、认证配置、HTTP 头或环境变量 |
-| 工具目录为空 | 工具被禁用、协议能力缺失、分页限制 | 查看工具过滤器、目录项限制和协议模式 |
-| 连接无法复用 | 连接身份不同、协议版本不支持、服务器拒绝租约 | 比较 `McpServerConnectionIdentity`，确认协议版本 |
-| 工具调用被拒绝 | 权限配置不允许、目录快照变更、服务端错误 | 检查 `permission_profile_for_server` 和调用上下文 |
-| 认证交互未触发 | 工具结果未携带连接器认证失败元数据 | 检查 `_codex_apps.connector_auth_failure` 字段 |
-| 沙箱策略未生效 | 服务器未声明能力、非本地 stdio、无可信启动器 | 检查 `codex/sandbox-state` 能力和执行环境 |
+| MCP 工具参数解析失败 | 顶层调用传入的不是合法 JSON 字符串 | 检查 `parse_mcp_tool_arguments` 分支和日志中的解析错误 |
+| Codex Apps 工具认证交互未触发 | 工具结果不被识别为连接器认证失败 | 确认结果是否命中 `is_connector_auth_failure_from_tool_result`，并检查 connector 标识 |
+| OpenAI 文件上传失败 | 缺少 ChatGPT 认证、非后端认证、执行器不支持沙箱文件流、路径不是文件或路径不可读 | 检查认证状态、目标 executor capability、路径和沙箱策略 |
+| 可审批模板未显示自定义问题 | 模板 schema version 不匹配，或缺少 server/connector/tool 精确匹配 | 检查模板 schema version、server_name、connector_id、tool_title |
+| 工具元数据丢失 | 调用跨连接后目录刷新，上下文不再有效 | 检查 `uses_connection_from` 和上下文失效分支 |
+| 搜索结果不符合预期 | 不应假设仍有 `web_search_provider` 或 `model_search` 路由 | 检查是否为 MCP 工具，还是普通 connector 调用路径 |
 
 **章节来源**
-- [binding.rs:200-537](file://codex-rs/codex-mcp/src/binding.rs#L200-L537)
-- [auth_elicitation.rs:1-180](file://codex-rs/codex-mcp/src/auth_elicitation.rs#L1-L180)
-- [sandbox_metadata.rs:1-82](file://codex-rs/codex-mcp/src/sandbox_metadata.rs#L1-L82)
-- [conformance README.md:1-121](file://scripts/mcp_conformance/README.md#L1-L121)
+- [core/mcp_tool_call.rs:130-160](file://codex-rs/core/src/mcp_tool_call.rs#L130-L160)
+- [core/mcp_tool_call.rs:971-1005](file://codex-rs/core/src/mcp_tool_call.rs#L971-L1005)
+- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/src/mcp_openai_file.rs#L112-L200)
+- [core/mcp_tool_approval_templates.rs:30-55](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L30-L55)
 
 ## 结论
-`codex-mcp` 在 `rmcp` 基础上构建了面向 Codex 的完整 MCP 运行时：它将协议握手、连接池、会话租约、工具目录、权限策略、认证交互、沙箱策略和可信访问整合为一个可组合的系统。其设计强调：
-- 以连接身份为核心的连接复用；
-- 以快照化工具目录为中心的调用安全性；
-- 以协议能力协商为基础的现代连接共享；
-- 以元数据契约承载的沙箱与审计信息；
-- 以一致性测试保障的协议兼容性。
+Codex 的 MCP 工具栈在当前仓库中以两个清晰层运行：
+- `codex-mcp` 公开连接、工具、沙箱、认证交互、事件和运行时的稳定接口；
+- `core` 的 `mcp_tool_call.rs` 负责会话层集成，包括参数解析、OpenAI 文件上传桥接、Codex Apps 增强、可审批模板、认证交互和结果后处理。
 
-对使用者而言，最关键的实践是：明确服务器权限、正确使用预绑定调用、理解沙箱元数据契约，并通过一致性测试和诊断指标定位问题。
+更重要的是，历史文档中可能出现的“模型级 Search MCP 路由”“`web_search_provider`”“`connector_openai_search_service.web_run`”等路径已经不存在于当前源码中。当前对工具的执行仍然遵循 MCP 调用模型；如果工具不是 MCP，则应查看 `connectors` 中的连接器运行时，而不继续在本文中添加不存在的路由描述。对外呈现时应明确：模型侧看到的 App 工具集合背后是 MCP 协议、连接器运行时与核心层集成的组合，而不是单一“Search MCP 服务”。

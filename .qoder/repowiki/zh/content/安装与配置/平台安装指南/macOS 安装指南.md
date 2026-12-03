@@ -6,6 +6,7 @@
 - [docs/install.md](file://docs/install.md)
 - [codex-cli/package.json](file://codex-cli/package.json)
 - [scripts/install/install.sh](file://scripts/install/install.sh)
+- [scripts/install/test_install_sh.py](file://scripts/install/test_install_sh.py)
 - [scripts/codex_package/targets.py](file://scripts/codex_package/targets.py)
 - [scripts/codex_package/dotslash.py](file://scripts/codex_package/dotslash.py)
 - [scripts/build_codex_package.py](file://scripts/build_codex_package.py)
@@ -31,7 +32,7 @@
 ## 简介
 本指南面向 macOS 用户，说明如何在 macOS 12 及以上系统中安装 OpenAI Codex CLI。Codex CLI 是一个在本地运行的编码助手，既可以通过终端直接运行，也可以配合编辑器、桌面应用或云端服务使用。
 
-仓库顶层文档提供了快速安装入口，并说明官方安装脚本默认从 `https://releases.openai.com/codex` 下载发布包，必要时回退到 GitHub Releases。仓库也提供 npm、Homebrew 和源码构建等多种安装路径。
+仓库顶层文档提供了快速安装入口，并说明官方安装脚本默认从 `https://releases.openai.com/codex` 下载发布包，必要时回退到 GitHub Releases。仓库也提供 npm、Homebrew、DotSlash 和源码构建等多种安装路径。
 
 **章节来源**
 - [README.md:12-45](file://README.md#L12-L45)
@@ -80,9 +81,9 @@ flowchart TD
 
 ## 推荐安装方式
 如果你希望最快地在 macOS 上获得 Codex CLI，推荐按以下优先级选择：
-1. 官方一键安装脚本：适合大多数用户，自动下载合适的发布包。
+1. 官方一键安装脚本：适合大多数用户，自动下载合适的发布包，并将可执行文件放到用户 PATH。
 2. Homebrew：适合已经使用 Homebrew 管理 macOS 软件的用户。
-3. npm 全局安装：适合 Node.js 开发者。
+3. npm 全局安装：适合 Node.js 开发者，并由 Node.js 工具链管理生命周期。
 4. 手动下载官方包：适合需要控制具体文件或安装路径的场景。
 5. DotSlash 文件：适合希望在源码仓库中锁定可执行版本的行为。
 6. 源码编译：适合开发者修改代码或自定义构建流程。
@@ -139,7 +140,7 @@ sequenceDiagram
 该脚本默认从 `https://releases.openai.com/codex` 下载发布包，并在元数据或资源下载失败时回退到 GitHub Releases。若希望强制使用 GitHub Releases，可以设置环境变量：
 - `CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=false`
 
-安装脚本会将二进制文件放入用户目录下的安装位置，并将 `codex` 加入 PATH，以便直接调用。
+安装脚本会将二进制文件放入用户目录下的安装位置，并将 `codex` 加入 PATH，以便直接调用。默认安装目录为 `$HOME/.local/bin`，可通过 `CODEX_INSTALL_DIR` 覆盖；Codex 的安装数据通常位于 `$CODEX_HOME/packages/standalone`，默认 `CODEX_HOME=$HOME/.codex`。
 
 ```mermaid
 flowchart TD
@@ -157,6 +158,36 @@ flowchart TD
 **图表来源**
 - [README.md:16-36](file://README.md#L16-L36)
 - [scripts/install/install.sh:1-40](file://scripts/install/install.sh#L1-L40)
+- [scripts/install/install.sh:20-28](file://scripts/install/install.sh#L20-L28)
+
+### PATH 转义与 Shell 配置文件
+当安装目录不在现有 PATH 中时，安装脚本会向 shell profile（例如 `~/.profile`）追加一行 `export PATH=...`。对包含元字符的安装路径，脚本会对双引号、反斜杠、美元符和反引号进行转义，并对交互式 shell 敏感的叹号做额外处理，使生成的 PATH 能安全地写回 profile。
+
+这能够覆盖包含特殊字符的安装路径，例如：
+- `literal$HOME`
+- `quote" back\tslash and !tick\``
+
+测试覆盖了这类路径：脚本应成功生成 `PATH` 导出行，新建 shell 中能解析到正确的 `codex` 路径，并且“当前终端”提示也能被正确执行。
+
+| 场景 | 行为 |
+|---|---|
+| 安装目录不含危险字符 | 生成普通 PATH 导出，如 `export PATH="/Users/me/bin:$PATH"` |
+| 安装目录含 `$`、`!`、`(`、反引号等 | 生成转义后的 PATH，避免变量展开或命令替换错误 |
+| PATH 已存在对应目录 | 不重复添加，仅提示目录已在 PATH 中 |
+| 已有 installer 标记的 PATH 块 | 用新目录重写旧块，而不是追加多个重复路径 |
+
+**章节来源**
+- [scripts/install/install.sh:600-632](file://scripts/install/install.sh#L600-L632)
+- [scripts/install/install.sh:655-665](file://scripts/install/install.sh#L655-L665)
+- [scripts/install/install.sh:1069-1081](file://scripts/install/install.sh#L1069-L1081)
+- [scripts/install/test_install_sh.py:138-167](file://scripts/install/test_install_sh.py#L138-L167)
+
+### macOS 上的二进制布局
+在 macOS 安装包中，安装器会同时暴露 Codex CLI 以及配套可执行文件。典型安装后，`install-bin/codex` 通常指向 `codex-home/packages/standalone/current/bin/codex` 的可执行目标；macOS 安装包还会确保旁边存在 `codex-code-mode-host`。
+
+**章节来源**
+- [scripts/install/install.sh:1253-1269](file://scripts/install/install.sh#L1253-L1269)
+- [scripts/install/test_install_sh.py:112-136](file://scripts/install/test_install_sh.py#L112-L136)
 
 ### Homebrew 安装
 仓库 README 明确列出 Homebrew Cask 安装方式：
@@ -320,7 +351,9 @@ Codex 基于 Rust 实现，遵循 `RUST_LOG` 环境变量控制日志级别。TU
 - `log_dir`：指定 TUI 日志目录。
 - `CODEX_HOME`：影响安装目录、缓存目录及日志目录的基础路径。
 - `CODEX_SQLITE_HOME`：当未设置时使用 `CODEX_HOME`；否则可用于区分 SQLite 存储路径。
+- `CODEX_INSTALL_DIR`：自定义官方安装脚本安装的 bin 目录。
 - `CODEX_INSTALLER_USE_RELEASES_OPENAI_COM`：控制官方安装脚本优先使用 releases.openai.com 还是 GitHub Releases。
+- `CODEX_NON_INTERACTIVE`、`CODEX_RELEASE`：控制安装脚本的交互模式和目标版本。
 
 日志默认位置：
 - 非交互式模式默认使用较严格的日志级别。
@@ -330,6 +363,7 @@ Codex 基于 Rust 实现，遵循 `RUST_LOG` 环境变量控制日志级别。TU
 - [docs/install.md:57-65](file://docs/install.md#L57-L65)
 - [codex-rs/config/src/config_toml.rs:376-384](file://codex-rs/config/src/config_toml.rs#L376-L384)
 - [README.md:24-36](file://README.md#L24-L36)
+- [scripts/install/install.sh:20-34](file://scripts/install/install.sh#L20-L34)
 
 ### 网络代理
 如果你在受控网络环境中遇到连接问题，可以尝试以下思路：
@@ -375,6 +409,63 @@ Codex 基于 Rust 实现，遵循 `RUST_LOG` 环境变量控制日志级别。TU
 - [docs/install.md:43-56](file://docs/install.md#L43-L56)
 
 ## 常见问题排查
+### 问题：PATH 中存在包含元字符的安装目录
+**现象**
+- 安装脚本报告 PATH 已配置或已更新。
+- 重启 terminal 后 `command -v codex` 找到的路径不正确。
+- “当前终端”提示信息在交互式 shell 中报错。
+
+**原因**
+安装脚本会在 profile 中使用 `export PATH="...$PATH"` 的形式追加安装目录。目录中的 `$`、反引号、`!`、`(`、`)` 等字符在 shell 中可能被解释为变量、命令替换或历史扩展。
+
+**处理建议**
+- 安装脚本已经对 `"`、`\`、`$`、反引号进行转义，并对 `!` 单独处理。
+- 如果遇到仍不可用的目录名，可使用标准目录名安装，再通过符号链接等方式访问。
+- 通过安装脚本打印的路径操作说明执行：
+  ```bash
+  export PATH="$INSTALL_DIR:$PATH" && codex
+  ```
+  或将 `$INSTALL_DIR` 替换为实际路径后再粘贴。
+
+**章节来源**
+- [scripts/install/install.sh:600-632](file://scripts/install/install.sh#L600-L632)
+- [scripts/install/install.sh:1069-1081](file://scripts/install/install.sh#L1069-L1081)
+- [scripts/install/test_install_sh.py:138-167](file://scripts/install/test_install_sh.py#L138-L167)
+
+### 问题：检测到现有的 npm managed Codex
+**现象**
+- 非交互式安装时报错或退出。
+- 终端输出类似“保留现有的 npm managed Codex”。
+- `.profile` 没有被 PATH 修改。
+
+**原因**
+当安装目录已经在 PATH 中，且该位置已有 `codex` 时，安装器会通过文件首行检测是否为 npm launcher。只有精确匹配 `#!/usr/bin/env node` 的首行才会被视为 npm launcher。
+
+这是为了防止把 ELF 二进制等可执行文件误判成 npm launcher。例如：
+- 首行是 `#!/usr/bin/env node`：被视为 npm launcher，保留已有安装。
+- 内容是 ELF 魔数加上 `#!/usr/bin/env node`：不被视为 npm launcher。
+
+```mermaid
+flowchart TD
+    Start["发现 PATH 中已有 codex"] --> Exists{"已存在可执行文件？"}
+    Exists -->|否| SkipDetect["不需要 npm launcher 检测"]
+    Exists -->|是| ReadShebang["读取首行"]
+    ReadShebang --> MatchExact{"是否精确匹配 #!/usr/bin/env node"}
+    MatchExact -->|是| KeepNpm["保留 npm 管理的 Codex"]
+    MatchExact -->|否| NotNpm["不被识别为 npm launcher"]
+    NotNpm --> MaybeELF["可能是 ELF 二进制"]
+    KeepNpm --> ExitWarn["输出保留提示"]
+    MaybeELF --> ContinueInstall["继续按正常流程判断冲突"]
+```
+
+**图表来源**
+- [scripts/install/install.sh:1021-1027](file://scripts/install/install.sh#L1021-L1027)
+- [scripts/install/test_install_sh.py:169-195](file://scripts/install/test_install_sh.py#L169-L195)
+
+**章节来源**
+- [scripts/install/install.sh:1021-1027](file://scripts/install/install.sh#L1021-L1027)
+- [scripts/install/test_install_sh.py:169-195](file://scripts/install/test_install_sh.py#L169-L195)
+
 ### 问题：权限拒绝
 **现象**
 - 提示无法执行二进制。
@@ -458,4 +549,6 @@ Codex 基于 Rust 实现，遵循 `RUST_LOG` 环境变量控制日志级别。TU
 ## 总结
 对于大多数 macOS 用户，推荐优先使用官方安装脚本或 Homebrew 安装 Codex CLI。如果你已经是 Node.js 开发者，可以使用 npm 全局安装；如果你希望源码仓库中锁定工具版本，可以使用 DotSlash；如果你是开发者，可以从源码编译。
 
-安装成功后，请根据实际需求配置 macOS 权限、日志目录和网络代理，并通过 `codex` 命令验证安装是否生效。遇到问题时，优先检查网络连通性、架构匹配、权限配置和日志输出。
+官方安装脚本在安装目录不在 PATH 时会向 shell profile 追加转义后的 PATH 导出，并在检测到 PATH 中已有 npm launcher 时进行保守保护：只有首行精确匹配 `#!/usr/bin/env node` 的文件才会被当作 npm launcher，其他可执行文件（例如 ELF 二进制）不会被误判。
+
+安装成功后，请根据实际需求配置 macOS 权限、日志目录和网络代理，并通过 `codex` 命令验证安装是否生效。遇到问题时，优先检查网络连通性、架构匹配、PATH 转义是否正确、是否存在 npm launcher 冲突，以及日志输出。

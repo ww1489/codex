@@ -13,6 +13,10 @@
 - [codex-api/realtime_websocket/methods_frameless_bidi.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_frameless_bidi.rs)
 - [websocket-auth/lib.rs](file://codex-rs/websocket-auth/src/lib.rs)
 - [websocket-client/lib.rs](file://codex-rs/websocket-client/src/lib.rs)
+- [exec-server-protocol/capabilities.rs](file://codex-rs/exec-server-protocol/src/capabilities.rs)
+- [exec-server/client_refresh.rs](file://codex-rs/exec-server/src/client_refresh.rs)
+- [exec-server/discoverV2/capability_manager.rs](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs)
+- [exec-server/discoverV2/tests/capability_watchers_tests.rs](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs)
 </cite>
 
 ## 目录
@@ -22,11 +26,12 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与连接保活](#性能与连接保活)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
-10. [附录：消息类型与连接示例](#附录消息类型与连接示例)
+6. [能力发现与执行器刷新](#能力发现与执行器刷新)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能与连接保活](#性能与连接保活)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
+11. [附录：消息类型与连接示例](#附录消息类型与连接示例)
 
 ## 引言
 
@@ -38,8 +43,11 @@
 - 说明会话状态更新、工具执行进度和模型响应流式传输等实时数据推送实现。
 - 给出客户端连接管理最佳实践、错误处理和异常恢复建议。
 - 提供具体连接流程和消息处理路径，便于在应用层实现对接。
+- 补充 exec-server 能力发现 `capabilities/discoverV2`、`DiscoverV2CapabilitiesRequest` / `ExecutorCapabilityDiscoveryV2Snapshot` 以及相关缓存失效与刷新通道。
 
 Codex 的实时 WebSocket 能力集中在 `codex-api` 模块中，通过多种协议版本（V1、无帧双向 Frameless Bidi、Realtime V2）统一封装为内部事件；底层连接由 `websocket-client` 提供代理、TLS 和策略感知能力；服务端升级前的鉴权则由 `websocket-auth` 提供可配置策略。
+
+此外，exec-server 侧提供了独立于实时会话流的能力发现通道：调用方使用 `capabilities/discoverV2` 请求执行器的插件、技能、MCP 配置和能力清单，并支持按工作目录和工作沙箱区分结果，同时受文件系统 watcher 变更驱动或显式 `force_reload` 刷新。
 
 ## 项目结构
 
@@ -50,10 +58,12 @@ Codex 的实时 WebSocket 能力集中在 `codex-api` 模块中，通过多种�
 | `codex-api/realtime_websocket` | 实时会话 API、协议解析、出站消息构造、事件轮询、音频帧发送、重连逻辑 | `mod.rs`、`protocol.rs`、`protocol_v1.rs`、`protocol_frameless_bidi.rs`、`methods.rs`、`methods_v1.rs`、`methods_v2.rs`、`methods_frameless_bidi.rs` |
 | `websocket-client` | 基于代理策略、Cookie 和 TLS 的 WebSocket 连接抽象 | `lib.rs` |
 | `websocket-auth` | WebSocket 升级前鉴权策略、能力令牌与签名 Bearer Token 校验 | `lib.rs` |
+| `exec-server` / `exec-server-protocol` | 能力发现方法、执行器能力快照、仓库定位缓存与 watcher 失效 | `client_refresh.rs`、`discoverV2/capability_manager.rs`、`src/capabilities.rs` |
 
 ```mermaid
 graph TB
     Client["Codex 调用方<br/>或 TUI 应用"] --> RealtimeClient["RealtimeWebsocketClient<br/>实时会话客户端"]
+    Client --> ExecRefresh["ExecServer 连接刷新<br/>client_refresh.rs"]
     RealtimeClient --> Methods["Methods 层<br/>消息编码与事件消费"]
     Methods --> Protocol["协议解析器<br/>V1 / Frameless Bidi / V2"]
     Methods --> WsStream["WsStream<br/>WebSocket 读写通道"]
@@ -61,6 +71,9 @@ graph TB
     WsConn --> Connector["WebSocketConnector<br/>代理/TLS/策略"]
     Server["后端实时 WebSocket 服务"] --- WsConn
     Auth["WebSocket 鉴权策略"] --- Server
+    Refresh["connection refresh 通道"] --> ExecRefresh
+    ExecRefresh --> Discovery["capabilities/discoverV2"]
+    Discovery --> CapManager["CapabilityManager<br/>能力库存与 watcher 失效"]
 ```
 
 **图表来源**   
@@ -68,6 +81,8 @@ graph TB
 - [codex-api/realtime_websocket/protocol.rs:1-40](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol.rs#L1-L40)
 - [websocket-client/lib.rs:1-80](file://codex-rs/websocket-client/src/lib.rs#L1-L80)
 - [websocket-auth/lib.rs:1-60](file://codex-rs/websocket-auth/src/lib.rs#L1-L60)
+- [exec-server/client_refresh.rs:1-60](file://codex-rs/exec-server/src/client_refresh.rs#L1-L60)
+- [exec-server/discoverV2/capability_manager.rs:1-60](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L60)
 
 **章节来源**   
 - [codex-api/realtime_websocket/mod.rs:1-22](file://codex-rs/codex-api/src/endpoint/realtime_websocket/mod.rs#L1-L22)
@@ -150,6 +165,8 @@ graph TB
 ## 架构总览
 
 Codex 的实时通信流程可以概括为：应用调用 `RealtimeWebsocketClient` → 构建请求和头部 → 通过 `WebSocketConnector` 建立 WebSocket → 通过 `WsStream` 转发文本和二进制帧 → 通过协议解析器转换为 `RealtimeEvent` → 应用层消费事件。
+
+exec-server 能力发现则是一个独立请求通道：上层通过 `client_refresh.rs` 暴露的 capabilities 查询预取能力，exec-server 侧使用 `discoverV2/capability_manager.rs` 维护全局仓库位置和每个沙箱上下文的发现快照，并由文件 watcher 标记脏位后刷新。
 
 ```mermaid
 sequenceDiagram
@@ -402,6 +419,148 @@ flowchart TD
 - [codex-api/realtime_websocket/methods.rs:556-760](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L760)
 - [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
 
+## 能力发现与执行器刷新
+
+`WebSocket 实时协议` 不仅负责实时事件通道，还与 exec-server 能力发现能力紧密协作。exec-server 提供 `capabilities/discoverV2` 能力发现方法，并通过 `client_refresh.rs` 暴露能力刷新通道；核心层可在连接或运行期预取执行器能力，使提示词、插件选择和工具列表能够基于实际可用的 executor 插件、技能和 MCP 配置动态构造。
+
+### 能力发现请求与响应
+
+exec-server 协议中定义了稳定的方法名、请求体、响应体和进程内共享快照：
+
+| 符号 | 角色 | 行为 |
+|---|---|---|
+| `CAPABILITIES_DISCOVER_V2_METHOD` | 方法名常量 | `"capabilities/discoverV2"` |
+| `DiscoverV2CapabilitiesRequest` | 发现请求 | 传入 `cwd`、可选 `sandbox` 和 `force_reload` |
+| `DiscoverV2CapabilitiesResponse` | 发现响应 | 返回 `plugins`、`skills` 和 `warnings` |
+| `ExecutorPlugin` | 插件元数据 | 包含名称、版本、根路径、文件和嵌套 skills |
+| `ExecutorSkill` | 技能元数据 | 包含名称、描述、路径、可选 discovery_root、依赖与策略 |
+| `ExecutorCapabilityDiscoveryV2Snapshot` | 客户端共享快照 | 包含 `environment_id` 和 `result`，用于进程内比较 |
+| `SkillDiscoveryRoot` | 技能搜索根 | 表示 standalone skill 的可发现根路径 |
+
+请求体关键字段语义如下：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `cwd` | `PathUri` | 工作目录 URI，用于计算线程与工作树相关能力 |
+| `sandbox` | 可选 `FileSystemSandboxContext` | 可选执行沙箱上下文，影响隔离范围下的能力扫描 |
+| `force_reload` | 布尔 | 强制刷新 executor 文件，即使 watcher 尚未报告变化 |
+
+响应中的 `ExecutorPlugin` 使用形如 `<name>@<marketplace>` 的环境本地 ID，并提供远端插件 ID、版本、根路径和已发现插件文件集合；`ExecutorSkill` 的名称可能是由其最近外层插件命名空间限定的最终名称，path 指向 `SKILL.md`，而非父目录。
+
+**章节来源**   
+- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+
+### discoverV2 缓存与失效
+
+`discoverV2/capability_manager.rs` 中的 `CapabilityManager` 是执行器能力发现的核心组件。它维护：
+
+- 预热的全局仓库位置；
+- 当前已注册的 LocationState；
+- 按沙箱上下文隔离的发现缓存；
+- 文件 watcher 注册与脏位标记。
+
+其关键行为如下：
+
+1. **预热与全局位置**  
+   `prewarm_locations` 初始化 codex home、用户 home 和系统 skills 根，缓存 `CapabilityLocationRequest` 与 `CapabilityLocations`。
+
+2. **discover 调用路径**  
+   `discover(sandbox, force_reload)` 先预 warm 位置，再调用内部 `get_or_refresh_locations`。若 watcher 已成功注册且未变脏，可复用缓存的位置；否则重新解析仓库。
+
+3. **沙箱上下文隔离**  
+   同一 `LocationState` 下维护 `Vec<Arc<CachedSandboxDiscovery>>`，按 `Option<FileSystemSandboxContext>` 区分；最多缓存 16 个沙箱上下文，超出时按 FIFO 淘汰最旧条目。
+
+4. **按需加载与一次性单元**  
+   单个沙箱发现的响应使用 `OnceCell<Arc<DiscoverV2CapabilitiesResponse>>` 保证并发加载只产生一次真实扫描；`Arc` 引用可跨调用共享。
+
+5. **Watcher 失效语义**  
+   `get_or_refresh_locations` 使用原子 dirty 标记。watcher 注册失败时会降级为每次请求重新扫描；watcher 注册成功但位置变脏时，下一次刷新会重建 LocationState 并清空 sandbox_discoveries，迫使后续 discover 重建结果。
+
+测试覆盖证实以下语义：
+
+- 文件 watcher 投递变更后，location snapshot 会替换、sandbox_discoveries 被清空。
+- 没有活跃订阅时，不会依赖背景缓存遮蔽请求级重新扫描。
+- 新增全局根、更新 plugin 版本、删除或变更 skill 内容都会被下一次 discover 捕获。
+- 不同沙箱上下文会并行保留各自的 discovered result，而 location snapshot 可单独被刷新。
+
+**章节来源**   
+- [exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
+- [exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
+
+### client_refresh 能力刷新通道
+
+`exec-server/src/client_refresh.rs` 主要负责计划性执行器替换后的连接刷新，但其公开职责与注释明确指出：普通恢复尝试恢复相同的 executor 会话，而计划性替换需要新会话，且不等待旧恢复放弃。该通道负责：
+
+- 查找新的 `Environment` 并复用或退休旧 session。
+- 若需要，建立新的 `ExecServerClient`。
+- 探测新连接状态。
+- 保证 lazy client 与 `Environment` 引用稳定，仅替换底层 `ExecServerClient`。
+
+虽然刷新入口名为 `refresh_connection`，但其设计目标是让核心层在 executor 更换或远程寻址更新后，主动调用 `Environment::refresh_connection`，然后继续通过 `capabilities/discoverV2` 预取能力快照。这样可避免旧 executor 的能力缓存误导后续模型步骤。
+
+关键同步要求包括：
+
+- `refresh_lock` 序列化显式 refresh。
+- `reconnect` 锁保护当前连接安装与取消。
+- `current_client` 锁保护当前客户端实例。
+- 已 retirement 的 session 不得发布环境状态。
+- 连接建立超时默认使用 `DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT`，注册请求超时也受此限制。
+
+```mermaid
+flowchart TD
+    Start["触发 connection refresh"] --> Lookup["查找新的 registry bundle"]
+    Lookup --> Stale{"观察到的 client 是否已变更"}
+    Stale -->|是| Restart["重新进入循环"]
+    Stale -->|否| SameOrReplace{"是否可复用相同 executor 连接"}
+    SameOrReplace -->|是| Break["保留原连接"]
+    SameOrReplace -->|否| ClaimRetirement["退休旧 session"]
+    ClaimRetirement --> CancelAttempt["取消挂起连接尝试"]
+    CancelAttempt --> StateTx["广播 Disconnected 状态"]
+    StateTx --> NewConnect["建立新 ExecServerClient"]
+    NewConnect --> Probe["连接探测与安装"]
+```
+
+**图表来源**   
+- [exec-server/client_refresh.rs:1-60](file://codex-rs/exec-server/src/client_refresh.rs#L1-L60)
+- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+
+**章节来源**   
+- [exec-server/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
+
+### 使用建议
+
+| 场景 | 建议 |
+|---|---|
+| 首次加载 executor 能力 | 在连接 executor 后调用 `capabilities/discoverV2`，传入工作目录 `cwd`；无需沙箱时省略 `sandbox`。 |
+| 沙箱内工具调用 | 传入 `FileSystemSandboxContext`，以便 executor 返回隔离范围内可见的技能和插件。 |
+| 资源刚变化 | 使用 `force_reload: true`，跳过 watcher 缓存并强制重新扫描。 |
+| 热更新执行器 | 调用 `Environment::refresh_connection`，之后重新预取 `discoverV2`，避免沿用旧 executor 的 inventory。 |
+| 进程内重复请求 | 使用 `ExecutorCapabilityDiscoveryV2Snapshot` 比较 environment_id 和 result Arc 相等性，减少多余 IO。 |
+| 订阅变更 | 依赖 CapabilityManager 的内部 watcher；外部消费者无需自行扫描文件系统，只需在 `force_reload` 或刷新后重新拉取快照。 |
+
+```mermaid
+sequenceDiagram
+    participant Caller as "核心层调用方"
+    participant Refresh as "client_refresh.rs"
+    participant Manager as "CapabilityManager"
+    participant Watchers as "文件 watcher"
+
+    Caller->>Manager: "discover(cwd, sandbox, force_reload)"
+    Manager->>Manager: "预热仓库位置"
+    alt watcher 可用且未变脏
+        Manager-->>Caller: "返回缓存的位置与沙箱发现"
+    else 需要刷新
+        Manager->>Watchers: "注册并标记 dirty"
+        Manager->>Manager: "重建 LocationState"
+        Manager-->>Caller: "返回 DiscoverV2CapabilitiesResponse"
+    end
+    Note over Caller,Manager: "executor 替换时调用 Environment::refresh_connection 后重新 discover"
+```
+
+**图表来源**   
+- [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+
 ## 依赖关系分析
 
 ```mermaid
@@ -437,11 +596,39 @@ classDiagram
         +authorize_upgrade(headers)
     }
 
+    class LazyRemoteExecServerClient {
+        +refresh_connection()
+    }
+
+    class CapabilityManager {
+        +prewarm_locations()
+        +discover(sandbox, force_reload)
+    }
+
+    class ExecutorCapabilityDiscoveryV2Snapshot {
+        +same_discovery(other)
+    }
+
+    class DiscoverV2CapabilitiesRequest {
+        +cwd
+        +sandbox
+        +force_reload
+    }
+
+    class DiscoverV2CapabilitiesResponse {
+        +plugins
+        +skills
+        +warnings
+    }
+
     RealtimeWebsocketClient --> RealtimeWebsocketConnection : "创建"
     RealtimeWebsocketConnection --> RealtimeWebsocketEvents : "事件消费"
     RealtimeWebsocketClient --> WebSocketConnector : "建立底层连接"
     WebSocketConnector --> WebSocketConnection : "封装"
     WebsocketAuthPolicy --> RealtimeWebsocketClient : "握手前鉴权"
+    LazyRemoteExecServerClient --> CapabilityManager : "连接刷新后预取能力"
+    CapabilityManager --> ExecutorCapabilityDiscoveryV2Snapshot : "生产共享快照"
+    DiscoverV2CapabilitiesRequest --> DiscoverV2CapabilitiesResponse : "发现请求"
 ```
 
 **图表来源**   
@@ -449,12 +636,18 @@ classDiagram
 - [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
 - [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
 - [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
+- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
 
 **章节来源**   
 - [codex-api/realtime_websocket/mod.rs:1-22](file://codex-rs/codex-api/src/endpoint/realtime_websocket/mod.rs#L1-L22)
 - [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
 - [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
 - [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
+- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [exec-server/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
+- [exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
 
 ## 性能与连接保活
 
@@ -465,18 +658,21 @@ classDiagram
 - `WebSocketConnection` 支持 Nagle 算法禁用，适合低延迟实时场景。
 - 事件解析器根据协议版本选择不同分支，避免重复解析。
 - 活跃转录状态使用锁保护，但只在事件处理路径上访问，影响范围有限。
+- CapabilityManager 使用 `OnceCell`、`Semaphore`、`Arc` 和 atomic dirty 标记，避免重复扫描仓库和重复解析能力。
 
 ### 连接保活
 
 - 底层 WebSocket 层自动回复 Pong。
 - 应用层无需额外心跳，除非业务要求显式心跳语义。
 - 若网络中间设备强制短连接，应在应用层增加业务心跳或定期发送轻量控制消息。
+- 执行器连接刷新不依赖普通 WebSocket 心跳；它由 registry 查找、retirement 和新连接探测组合而成。
 
 ### 资源释放
 
 - 连接关闭时应调用 `close` 或 `close_transport`。
 - 不再使用的连接不应继续轮询 `next_event`。
 - 策略撤销后的连接应立即丢弃，不可重试。
+- executor 连接 retire 后不应继续发布环境状态；refresh_connection 负责在连接替换期间取消挂起的连接尝试。
 
 [本节为通用指导，不直接分析具体源码行]
 
@@ -493,6 +689,8 @@ classDiagram
 | 事件流提前结束 | 解析器期望 `session.started` 但未收到 | 检查 Frameless Bidi 会话是否真正启动 |
 | 音频无法播放 | 采样率、声道数或数据格式不匹配 | 使用 `send_audio_frame` 并核对会话音频配置 |
 | 重连耗尽 | 连续多次连接失败 | 检查网络、代理、TLS 证书和服务端可用性 |
+| discoverV2 返回列表陈旧 | 未刷新 watcher 也未使用 `force_reload` | 修改文件后重新调用 discover，或启用 refresh/connection refresh |
+| exec 连接刷新无变化 | 观察者持有的 client 已变更或 executor registration 已换 | 检查 registry bundle 是否稳定、调用链是否竞争安装新连接 |
 
 ### 错误分类
 
@@ -502,17 +700,23 @@ classDiagram
 | 连接错误 | `WsError` | 底层 WebSocket 错误 |
 | 协议错误 | `ApiError::Stream` | 消息编码、解析或会话状态错误 |
 | 鉴权错误 | `WebsocketAuthError` | 升级前鉴权失败 |
+| executor 刷新 | `ExecServerError` | 连接刷新、registry 请求或 protocol 配置错误 |
+| 能力发现失败 | `io::Error` | CapabilityManager 仓库扫描失败 |
 
 **章节来源**   
 - [codex-api/realtime_websocket/methods.rs:556-638](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L638)
 - [websocket-client/lib.rs:1-80](file://codex-rs/websocket-client/src/lib.rs#L1-L80)
 - [websocket-auth/lib.rs:360-479](file://codex-rs/websocket-auth/src/lib.rs#L360-L479)
+- [exec-server/discoverV2/capability_manager.rs:100-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L100-L184)
+- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
 
 ## 结论
 
 Codex 的 WebSocket 实时协议以 `codex-api` 为核心，将多种协议变体统一为内部事件模型，并通过 `websocket-client` 提供安全的网络连接能力，通过 `websocket-auth` 提供灵活的升级前鉴权策略。连接建立过程强调策略校验、代理支持和 TLS 一致性；事件消费过程强调协议版本适配、活跃转录维护和清晰的错误分类。
 
-在实际使用中，建议优先使用 `RealtimeWebsocketClient` 提供的标准接口，避免直接操作底层 WebSocket 流；对于需要高可靠性的场景，应在应用层实现有限的重连策略，并结合日志和诊断数据定位协议不匹配、鉴权失败和网络策略问题。
+同时，exec-server 能力发现能力补齐了“实时事件之外”的 executor 库存可见性问题。通过 `capabilities/discoverV2`、`ExecutorCapabilityDiscoveryV2Snapshot`、`CapabilityManager` 和 `client_refresh.rs`，Codex 可以将 executor 的插件、技能和 MCP 配置纳入模型决策上下文，并在 executor 替换或文件 watcher 变更时刷新结果。
+
+在实际使用中，建议优先使用 `RealtimeWebsocketClient` 提供的标准接口，避免直接操作底层 WebSocket 流；对于需要高可靠性的场景，应在应用层实现有限的重连策略，并结合日志和诊断数据定位协议不匹配、鉴权失败和网络策略问题。executor 能力侧应结合 `force_reload`、沙箱上下文和 refresh_connection 控制缓存失效，确保提示词、工具与技能始终与实际 executor 保持一致。
 
 [本节为总结性内容，不直接分析具体源码行]
 
@@ -557,9 +761,25 @@ Codex 的 WebSocket 实时协议以 `codex-api` 为核心，将多种协议变�
 - WebSocket 连接策略与 TLS 包装：  
   [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
+- 能力发现方法名与数据结构：  
+  [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+
+- capability_manager 预热、缓存与刷新：  
+  [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+
+- 连接刷新与连接生命周期同步：  
+  [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+
+- watcher 失效与缓存语义测试：  
+  [exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
+
 **章节来源**   
 - [codex-api/realtime_websocket/methods.rs:292-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L292-L318)
 - [codex-api/realtime_websocket/methods.rs:556-638](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L638)
 - [codex-api/realtime_websocket/methods.rs:922-1042](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L922-L1042)
 - [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
 - [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
+- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)

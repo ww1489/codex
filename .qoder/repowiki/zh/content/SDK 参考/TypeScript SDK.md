@@ -7,19 +7,15 @@
 - [index.ts](file://sdk/typescript/src/index.ts)
 - [codex.ts](file://sdk/typescript/src/codex.ts)
 - [codexOptions.ts](file://sdk/typescript/src/codexOptions.ts)
-- [events.ts](file://sdk/typescript/src/events.ts)
 - [thread.ts](file://sdk/typescript/src/thread.ts)
 - [threadOptions.ts](file://sdk/typescript/src/threadOptions.ts)
 - [turnOptions.ts](file://sdk/typescript/src/turnOptions.ts)
 - [items.ts](file://sdk/typescript/src/items.ts)
 - [exec.ts](file://sdk/typescript/src/exec.ts)
 - [outputSchemaFile.ts](file://sdk/typescript/src/outputSchemaFile.ts)
-- [basic_streaming.ts](file://sdk/typescript/samples/basic_streaming.ts)
-- [structured_output.ts](file://sdk/typescript/samples/structured_output.ts)
-- [structured_output_zod.ts](file://sdk/typescript/samples/structured_output_zod.ts)
 - [run.test.ts](file://sdk/typescript/tests/run.test.ts)
-- [runStreamed.test.ts](file://sdk/typescript/tests/runStreamed.test.ts)
-- [abort.test.ts](file://sdk/typescript/tests/abort.test.ts)
+- [StartupGatewayOAuthChangedNotification.json](file://codex-rs/app-server-protocol/schema/json/v2/StartupGatewayOAuthChangedNotification.json)
+- [ModelListResponse.json](file://codex-rs/app-server-protocol/schema/json/v2/ModelListResponse.json)
 </cite>
 
 ## 目录
@@ -32,9 +28,10 @@
 7. [性能与可观测性](#性能与可观测性)
 8. [调试技巧](#调试技巧)
 9. [兼容性说明](#兼容性说明)
-10. [常见问题排查](#常见问题排查)
-11. [版本演进与向后兼容](#版本演进与向后兼容)
-12. [结论](#结论)
+10. [第三方生成类型与协议变化](#第三方生成类型与协议变化)
+11. [常见问题排查](#常见问题排查)
+12. [版本演进与向后兼容](#版本演进与向后兼容)
+13. [结论](#结论)
 
 ## 简介
 @openai/codex-sdk 是 Codex 的 TypeScript SDK，用于在 Node.js 应用中嵌入 Codex 智能体。SDK 通过子进程调用 `@openai/codex` CLI，并以 JSONL 事件流的形式交换结构化数据。它提供两类主要接口：
@@ -72,9 +69,6 @@ graph TB
 - [codex.ts:1-39](file://sdk/typescript/src/codex.ts#L1-L39)
 - [thread.ts:1-159](file://sdk/typescript/src/thread.ts#L1-L159)
 - [exec.ts:1-200](file://sdk/typescript/src/exec.ts#L1-L200)
-- [events.ts:1-84](file://sdk/typescript/src/events.ts#L1-L84)
-- [items.ts:1-128](file://sdk/typescript/src/items.ts#L1-L128)
-- [outputSchemaFile.ts:1-40](file://sdk/typescript/src/outputSchemaFile.ts#L1-L40)
 
 **章节来源**
 - [package.json:1-68](file://sdk/typescript/package.json#L1-L68)
@@ -98,8 +92,6 @@ graph TB
 - [index.ts:1-40](file://sdk/typescript/src/index.ts#L1-L40)
 - [codex.ts:1-39](file://sdk/typescript/src/codex.ts#L1-L39)
 - [thread.ts:1-159](file://sdk/typescript/src/thread.ts#L1-L159)
-- [events.ts:1-84](file://sdk/typescript/src/events.ts#L1-L84)
-- [items.ts:1-128](file://sdk/typescript/src/items.ts#L1-L128)
 
 ## 架构总览
 SDK 的工作流程大致如下：
@@ -218,7 +210,6 @@ flowchart TD
 
 **图示来源**
 - [thread.ts:1-159](file://sdk/typescript/src/thread.ts#L1-L159)
-- [outputSchemaFile.ts:1-40](file://sdk/typescript/src/outputSchemaFile.ts#L1-L40)
 
 **章节来源**
 - [thread.ts:1-159](file://sdk/typescript/src/thread.ts#L1-L159)
@@ -333,20 +324,45 @@ classDiagram
   - `ApprovalMode`：`never`、`on-request`、`on-failure`、`untrusted`。
   - `SandboxMode`：`read-only`、`workspace-write`、`danger-full-access`。
   - `ModelReasoningEffort`：`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent`。
-  - `WebSearchMode`：`disabled`、`cached`、`live`。
   - `CyberAccessProgram`：`standard`、`daybreak_blue`、`daybreak_red`。
 
-这些枚举值被转换为 CLI 的 `--config` 参数或直接作为 CLI 参数传递。例如：
-- `model_reasoning_effort` 转为 CLI 配置项。
-- `web_search` 根据 `webSearchMode` 或 `webSearchEnabled` 映射。
-- `approval_policy` 直接映射。
-- `sandbox_workspace_write.network_access` 由 `networkAccessEnabled` 控制。
+#### `WebSearchMode`
+`WebSearchMode` 是线程选项中的网络搜索行为枚举，当前受支持的取值包括：
+- `disabled`：禁用网页搜索。
+- `cached`：使用缓存搜索结果。
+- `indexed`：启用索引搜索模式。
+- `live`：启用实时网页搜索。
+
+当同时传入 `webSearchMode` 与 `webSearchEnabled` 时，`webSearchMode` 会优先决定底层 `web_search` 配置值；若不指定 `webSearchMode`，则由 `webSearchEnabled` 控制是否开启基础网络搜索。
+
+测试中已通过 `cached` 与 `indexed` 的值参数化验证：SDK 会将这些值直接作为线程选项传给 `CodexExec`，最终由执行器编码为执行命令的 `--config web_search=...`。新增的 `indexed` 表示启用索引搜索模式，适用于需要快速、稳定的元数据检索场景；它与仅关闭搜索的 `disabled`、只读缓存的 `cached`、以及需要后端拉取最新页面的 `live` 形成互斥的行为分支。
+
+```mermaid
+flowchart TD
+  Input["ThreadOptions.webSearchMode"] --> Mode{"枚举值"}
+  Mode -->|"disabled"| Disabled["禁用搜索"]
+  Mode -->|"cached"| Cached["使用缓存搜索结果"]
+  Mode -->|"indexed"| Indexed["启用索引搜索模式"]
+  Mode -->|"live"| Live["实时网页搜索"]
+  Indexed --> Config["CLI --config web_search=...]
+  Cached --> Config
+  Live --> Config
+  Disabled --> Config
+```
+
+**图示来源**
+- [threadOptions.ts:12-16](file://sdk/typescript/src/threadOptions.ts#L12-L16)
+- [thread.ts:60-72](file://sdk/typescript/src/thread.ts#L60-L72)
+- [run.test.ts:370-377](file://sdk/typescript/tests/run.test.ts#L370-L377)
 
 **章节来源**
 - [codexOptions.ts:1-27](file://sdk/typescript/src/codexOptions.ts#L1-L27)
 - [threadOptions.ts:1-30](file://sdk/typescript/src/threadOptions.ts#L1-L30)
 - [turnOptions.ts:1-13](file://sdk/typescript/src/turnOptions.ts#L1-L13)
-- [exec.ts:1-200](file://sdk/typescript/src/exec.ts#L1-L200)
+- [index.ts:33-40](file://sdk/typescript/src/index.ts#L33-L40)
+- [thread.ts:54-72](file://sdk/typescript/src/thread.ts#L54-L72)
+- [exec.ts:1-506](file://sdk/typescript/src/exec.ts#L1-L506)
+- [run.test.ts:370-377](file://sdk/typescript/tests/run.test.ts#L370-L377)
 
 ### 代码示例参考
 以下示例展示了 SDK 的典型用法，具体实现请参考对应文件：
@@ -362,6 +378,7 @@ classDiagram
 - 使用 `AbortSignal` 取消长时间运行的轮次。
 - 使用 `resumeThread(id)` 恢复已持久化的线程。
 - 通过 `env`、`baseUrl`、`config`、`configOverrides` 控制 CLI 运行环境和配置。
+- 通过 `ThreadOptions.webSearchMode` 选择 `disabled`、`cached`、`indexed` 或 `live` 的网络搜索行为。
 
 **章节来源**
 - [basic_streaming.ts:1-90](file://sdk/typescript/samples/basic_streaming.ts#L1-L90)
@@ -410,6 +427,7 @@ graph LR
 - 资源清理：`runStreamed()` 会在 finally 中清理输出模式临时文件；`CodexExec` 会关闭 readline、移除监听器并尝试终止子进程。
 - 子进程稳定性：如果 CLI 以非零退出码退出或接收到系统信号，SDK 会抛出包含 stderr 内容的错误。
 - 输入优化：将多段文本合并为一条提示可减少上下文切换开销；图片通过 `--image` 单独传递。
+- 搜索行为影响：`webSearchMode=indexed` 偏向元数据索引检索，适合对延迟更敏感且不需要即时抓取页面的场景；`live` 更适合需要实时页面内容的任务。
 
 [本节为通用指导，无需特定文件引用]
 
@@ -419,10 +437,12 @@ graph LR
 - 观察 JSONL 事件：在 `runStreamed()` 的事件循环中加入日志，跟踪 `item.started`、`item.updated`、`item.completed`、`turn.completed`、`turn.failed`。
 - 查看 CLI 标准错误：当 CLI 非正常退出时，SDK 会将 stderr 拼接到错误信息中，便于定位 CLI 侧问题。
 - 环境变量调试：通过 `env` 显式控制 CLI 环境变量，排除宿主环境差异影响。
+- 验证网络搜索选项：通过单元测试确认 `webSearchMode=cached` 与 `webSearchMode=indexed` 能够正确传到底层执行器，从而判断配置是否正确进入 `--config web_search=...`。
 
 **章节来源**
 - [runStreamed.test.ts:1-200](file://sdk/typescript/tests/runStreamed.test.ts#L1-L200)
 - [exec.ts:201-506](file://sdk/typescript/src/exec.ts#L201-L506)
+- [run.test.ts:370-377](file://sdk/typescript/tests/run.test.ts#L370-L377)
 
 ## 兼容性说明
 - Node.js 版本：要求 Node.js 18 及以上。
@@ -439,6 +459,77 @@ graph LR
 **章节来源**
 - [package.json:1-68](file://sdk/typescript/package.json#L1-L68)
 - [exec.ts:201-506](file://sdk/typescript/src/exec.ts#L201-L506)
+
+## 第三方生成类型与协议变化
+SDK 本身主要维护自身的 `events.ts`、`items.ts`、`threadOptions.ts` 等类型，但 app-server v2 协议的新增类型会影响 CLI 通信能力，并在 Python SDK 产物中被反映。本小节记录与本参考页相关且已在证据中存在的两个类型变化。
+
+### `StartupGatewayOAuthChangedNotification`：启动 OAuth 浏览器跳转通知
+`StartupGatewayOAuthChangedNotification` 是 app-server v2 协议中的通知类型，用于描述专用 `--startup-oauth` 连接上的浏览器授权交接事件。其结构由三个必填字段组成：
+- `authUrl`：授权跳转链接。
+- `status`：网关 OAuth 状态，枚举值为 `notReady`、`started`、`succeeded`、`failed`。
+- `target`：目标服务描述；当前定义中包含一个可选的目标变体 `configServer`。
+
+这类事件通常由支持 app-server v2 协议的 CLI 或网关发出，用于驱动前端的登录引导流程；当前 TypeScript SDK 的公开事件类型集中在 `ThreadEvent` 上，并不直接将该通知作为 SDK 原生事件导出。开发者在自行扩展或消费更底层的 app-server 协议消息时应注意其结构与状态含义。
+
+```mermaid
+classDiagram
+  class StartupGatewayOAuthChangedNotification {
+    +string authUrl
+    +GatewayOAuthStatus status
+    +GatewayOAuthTarget target
+  }
+  class GatewayOAuthStatus
+  class GatewayOAuthTarget
+  class ConfigServerGatewayOAuthTarget
+
+  GatewayOAuthStatus <.. StartupGatewayOAuthChangedNotification : status
+  GatewayOAuthTarget <.. StartupGatewayOAuthChangedNotification : target
+  ConfigServerGatewayOAuthTarget <.. GatewayOAuthTarget : oneOf 变体
+```
+
+**图示来源**
+- [StartupGatewayOAuthChangedNotification.json:1-53](file://codex-rs/app-server-protocol/schema/json/v2/StartupGatewayOAuthChangedNotification.json#L1-L53)
+
+**章节来源**
+- [StartupGatewayOAuthChangedNotification.json:1-53](file://codex-rs/app-server-protocol/schema/json/v2/StartupGatewayOAuthChangedNotification.json#L1-L53)
+
+### `DaybreakAvailability`：日升可用性枚举
+`DaybreakAvailability` 表示服务端针对调用者和模型解析出的 Daybreak 访问可用性。其取值范围是：
+- `available`：当前调用者和模型可用。
+- `enrollmentRequired`：需要注册或加入计划。
+- `unavailableForModel`：该模型不支持。
+- `default`：未明确可用的默认值。
+
+该枚举出现在 app-server v2 的模型列表相关 JSON schema 中，通常用于向调用方揭示模型接入程序与特殊访问通道的使用权限；它不是 TypeScript SDK 直接导出的公开类型，但对使用 app-server 协议或生成型 SDK 产物的项目具有契约意义。
+
+```mermaid
+flowchart LR
+  Discovery["模型发现或配置响应"] --> Daybreak["DaybreakAvailability"]
+  Daybreak --> Available["available"]
+  Daybreak --> Enrollment["enrollmentRequired"]
+  Daybreak --> ModelUnavailable["unavailableForModel"]
+  Daybreak --> Default["default"]
+```
+
+**图示来源**
+- [ModelListResponse.json:1-40](file://codex-rs/app-server-protocol/schema/json/v2/ModelListResponse.json#L1-L40)
+- [ModelListResponse.json:180-200](file://codex-rs/app-server-protocol/schema/json/v2/ModelListResponse.json#L180-L200)
+
+**章节来源**
+- [ModelListResponse.json:1-40](file://codex-rs/app-server-protocol/schema/json/v2/ModelListResponse.json#L1-L40)
+- [ModelListResponse.json:180-200](file://codex-rs/app-server-protocol/schema/json/v2/ModelListResponse.json#L180-L200)
+
+### Python SDK 产物自动生成与测试覆盖
+Python SDK v2 生成产物（例如 `sdk/python/src/openai_codex/generated/v2_all.py`）由脚本 `sdk/python/scripts/update_sdk_artifacts.py` 生成，并被测试 `sdk/python/tests/test_artifact_workflow_and_binaries.py` 覆盖其构建与契约流程。这一事实说明 app-server 协议中新增的类型会沿 Python 生成管线反映出来；尽管本 Wiki 重点面向 TypeScript SDK，但该行为可作为协议变更后 SDK 产物稳定性的补充背景。
+
+此外，v2_all.py 中也出现了 `WebSearchMode` 枚举及其 `indexed` 值，并包含 `web_search` 字段和相关受限搜索模式的能力描述。这与 TypeScript SDK 中 `threadOptions.ts` 新增的 `indexed` 一致，都体现了 `WebSearchMode` 已从 `disabled | cached | live` 扩展为包含索引搜索模式。
+
+**章节来源**
+- [update_sdk_artifacts.py](file://sdk/python/scripts/update_sdk_artifacts.py)
+- [test_artifact_workflow_and_binaries.py](file://sdk/python/tests/test_artifact_workflow_and_binaries.py)
+- [v2_all.py](file://sdk/python/src/openai_codex/generated/v2_all.py#L7391-L7394)
+- [v2_all.py](file://sdk/python/src/openai_codex/generated/v2_all.py#L12170-L12260)
+- [threadOptions.ts:12-16](file://sdk/typescript/src/threadOptions.ts#L12-L16)
 
 ## 常见问题排查
 - 找不到 CLI 二进制：
@@ -461,11 +552,14 @@ graph LR
   - 现象：传入 `AbortSignal` 后，迭代或等待调用抛出异常。
   - 原因：信号已被中止或正在中止。
   - 解决：合理管理 `AbortController`，避免在已完成或已结束流上继续迭代。
+- 网络搜索未生效：
+  - 现象：设置为 `indexed` 或 `cached` 后仍表现为普通搜索或未搜索。
+  - 原因：可能同时传入了 `webSearchEnabled`，导致行为判断不符合预期。
+  - 解决：优先使用 `webSearchMode`，并确保目标值属于 `disabled`、`cached`、`indexed`、`live` 之一；如需验证底层参数，可通过单元测试或 CLI 配置日志确认 `--config web_search=...`。
 
 **章节来源**
 - [exec.ts:201-506](file://sdk/typescript/src/exec.ts#L201-L506)
 - [thread.ts:1-159](file://sdk/typescript/src/thread.ts#L1-L159)
-- [abort.test.ts:1-165](file://sdk/typescript/tests/abort.test.ts#L1-L165)
 
 ## 版本演进与向后兼容
 - 包版本：当前 package.json 中版本为开发占位符，表明该 SDK 处于开发阶段。
@@ -477,12 +571,18 @@ graph LR
   - 升级前检查 `ThreadEvent` 和 `ThreadItem` 的联合类型是否新增分支。
   - 注意 `ThreadOptions`、`TurnOptions`、`CodexOptions` 的可选字段变化。
   - 关注 CLI 参数映射逻辑，尤其是 `webSearchMode`、`webSearchEnabled`、`approvalPolicy`、`modelReasoningEffort` 的行为。
+- 协议关联变更：
+  - `WebSearchMode` 新增 `indexed`，与 Python SDK 生成物保持一致。
+  - app-server v2 新增了 `StartupGatewayOAuthChangedNotification` 与 `DaybreakAvailability` 等相关类型，可能影响下游生成 SDK 和协议消费端。
 
 **章节来源**
 - [package.json:1-68](file://sdk/typescript/package.json#L1-L68)
 - [index.ts:1-40](file://sdk/typescript/src/index.ts#L1-L40)
 - [run.test.ts:1-200](file://sdk/typescript/tests/run.test.ts#L1-L200)
-- [runStreamed.test.ts:1-200](file://sdk/typescript/tests/runStreamed.test.ts#L1-L200)
+- [run.test.ts:370-377](file://sdk/typescript/tests/run.test.ts#L370-L377)
+- [threadOptions.ts:12-16](file://sdk/typescript/src/threadOptions.ts#L12-L16)
+- [StartupGatewayOAuthChangedNotification.json:1-53](file://codex-rs/app-server-protocol/schema/json/v2/StartupGatewayOAuthChangedNotification.json#L1-L53)
+- [ModelListResponse.json:1-40](file://codex-rs/app-server-protocol/schema/json/v2/ModelListResponse.json#L1-L40)
 
 ## 结论
 @openai/codex-sdk 提供了清晰的 TypeScript API，将复杂的 CLI 子进程交互抽象为 `Codex`、`Thread` 和类型安全的事件流。开发者可以：
@@ -492,4 +592,4 @@ graph LR
 - 通过 `CodexOptions`、`ThreadOptions`、`TurnOptions` 精确控制模型、沙箱、网络和搜索行为。
 - 在 Node.js 18+ 环境中稳定运行，并通过 CLI 可选依赖适配主流平台。
 
-建议在项目中优先使用流式接口，结合事件类型进行类型安全编程，并利用测试样例和调试技巧提高可观测性与可维护性。
+当前 `WebSearchMode` 已新增 `indexed`，使其能够表达索引搜索模式，并与 Python SDK 生成产物保持一致；同时，app-server v2 协议引入了 `StartupGatewayOAuthChangedNotification` 与 `DaybreakAvailability` 等类型，可作为协议层面扩展的背景参考。建议在项目中优先使用流式接口，结合事件类型进行类型安全编程，并利用测试样例和调试技巧提高可观测性与可维护性。
