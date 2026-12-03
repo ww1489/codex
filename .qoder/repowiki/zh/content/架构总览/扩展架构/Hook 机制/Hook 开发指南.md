@@ -18,19 +18,26 @@
 - [codex-rs/hooks/src/events/pre_tool_use.rs](file://codex-rs/hooks/src/events/pre_tool_use.rs)
 - [codex-rs/hooks/src/events/session_start.rs](file://codex-rs/hooks/src/events/session_start.rs)
 - [codex-rs/hooks/src/events/permission_request.rs](file://codex-rs/hooks/src/events/permission_request.rs)
-- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs](file://codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs)
+- [codex-rs/ext/guardian-v3/src/shadow.rs](file://codex-rs/ext/guardian-v3/src/shadow.rs)
+- [codex-rs/ext/guardian-v3/src/evidence.rs](file://codex-rs/ext/guardian-v3/src/evidence.rs)
+- [codex-rs/ext/guardian-v3/src/housekeeper.rs](file://codex-rs/ext/guardian-v3/src/housekeeper.rs)
+- [codex-rs/ext/guardian-v3/src/delivery.rs](file://codex-rs/ext/guardian-v3/src/delivery.rs)
+- [codex-rs/ext/guardian-v3/src/inbox.rs](file://codex-rs/ext/guardian-v3/src/inbox.rs)
+- [codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs](file://codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs)
 - [codex-rs/message-board/src/tools/selection.rs](file://codex-rs/message-board/src/tools/selection.rs)
 - [codex-rs/message-board/src/tools.rs](file://codex-rs/message-board/src/tools.rs)
 - [codex-rs/message-board/src/local/queries.rs](file://codex-rs/message-board/src/local/queries.rs)
-- [codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs](file://codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs)
-- [codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs](file://codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs)
-- [codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs](file://codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs)
-- [codex-rs/ext/guardian-v2/src/async_scorer/classification.rs](file://codex-rs/ext/guardian-v2/src/async_scorer/classification.rs)
-- [codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs](file://codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs)
 - [codex-rs/ext/history-notes/src/requests.rs](file://codex-rs/ext/history-notes/src/requests.rs)
 - [codex-rs/ext/history-notes/src/tools.rs](file://codex-rs/ext/history-notes/src/tools.rs)
 - [codex-rs/ext/history-notes/src/backend.rs](file://codex-rs/ext/history-notes/src/backend.rs)
 - [codex-rs/ext/history-notes/src/extension.rs](file://codex-rs/ext/history-notes/src/extension.rs)
+- [codex-rs/tui/src/pets/mod.rs](file://codex-rs/tui/src/pets/mod.rs)
+- [codex-rs/tui/src/pets/ambient.rs](file://codex-rs/tui/src/pets/ambient.rs)
+- [codex-rs/tui/src/pets/image_protocol.rs](file://codex-rs/tui/src/pets/image_protocol.rs)
+- [codex-rs/tui/src/render/highlight.rs](file://codex-rs/tui/src/render/highlight.rs)
+- [codex-rs/tui/src/render/renderable.rs](file://codex-rs/tui/src/render/renderable.rs)
 </cite>
 
 ## 目录
@@ -59,15 +66,16 @@
 - 执行器作用域 Hook
 - 基于扩展注册表的内置与远程工具 Hook
 
-本文从仓库源码出发，给出体系化说明，包括 Hook 发现、匹配、调度、执行、输出解析、MCP 集成、状态持久键、事件负载结构，以及 Guardian v3、Guardian v2、history-notes 等实际 Hook 扩展的行为差异。
+本文从仓库源码出发，给出体系化说明，包括 Hook 发现、匹配、调度、执行、输出解析、MCP 集成、状态持久键、事件负载结构，以及 Guardian v3、Guardian v2、history-notes 等实际 Hook 扩展的行为差异。本次更新进一步补充了 Guardian v3 shadow mode 指标采集与证据截断规则、宠物动画终端图片渲染机制，以及 TUI 主题渲染器单例生命周期注意事项。
 
 ## 项目结构
 Hook 相关代码主要集中在 `codex-rs/hooks` 包中，同时多个扩展 crate 通过扩展注册表或消息板协议提供工具能力：
 - `codex-rs/hooks`：通用的 Hook 引擎、事件驱动、命令式执行和 MCP 工具桥接。
-- `codex-rs/ext/guardian-v3`：评审对话中的证据检索工具、订阅管理与引导语。
+- `codex-rs/ext/guardian-v3`：评审对话中的证据检索工具、订阅管理、引导语、影子评审指标、证据路由与投递。
 - `codex-rs/message-board`：通用消息板工具、查询和订阅契约，供上层 Hook 使用。
 - `codex-rs/ext/guardian-v2`：异步评分策略、对话准入复用、分类指标和 wrapper 延迟折扣。
 - `codex-rs/ext/history-notes`：历史恢复与私有笔记工具，包含请求类型、工具注册、HTTP 后端和扩展安装逻辑。
+- `codex-rs/tui`：主题样式渲染、语法高亮引擎，以及独立的 pets 子模块提供的终端附加图像输出。
 
 ```mermaid
 graph TB
@@ -79,8 +87,10 @@ graph TB
     A --> H["hooks/types.rs<br/>HookFn/HookPayload"]
     A --> I["hooks/environment.rs<br/>环境 Hook 执行契约"]
     A --> J["hooks/mcp.rs<br/>HookMcpCall/Executor"]
-    X["ext/guardian-v3/retrieval_tools.rs<br/>评审检索工具绑定"] --> Y["message-board/*<br/>消息板工具契约"]
+    X["ext/guardian-v3/*<br/>shadow / evidence / housekeeper / delivery"] --> M["message-board/*<br/>消息板工具契约"]
     Z["ext/history-notes/*<br/>历史与笔记扩展"] --> W["后端 HTTP 代理与工具注册"]
+    N["tui/pets/*<br/>AmbientPet / ImageProtocol"] --> O["终端 Kitty/Sixel 协议"]
+    R["tui/render/highlight.rs<br/>语法高亮单例"] --> S["theme_override / THEME_REVISION"]
 ```
 
 图表来源
@@ -90,12 +100,13 @@ graph TB
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mcp_runner.rs:1-183](file://codex-rs/hooks/src/engine/mcp_runner.rs#L1-L183)
 - [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
-- [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:1-101](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L1-L101)
-- [codex-rs/message-board/src/tools/selection.rs:1-23](file://codex-rs/message-board/src/tools/selection.rs#L1-L23)
-- [codex-rs/message-board/src/tools.rs:107-134](file://codex-rs/message-board/src/tools.rs#L107-L134)
-- [codex-rs/message-board/src/local/queries.rs:132-154](file://codex-rs/message-board/src/local/queries.rs#L132-L154)
-- [codex-rs/ext/history-notes/src/tools.rs:1-130](file://codex-rs/ext/history-notes/src/tools.rs#L1-L130)
-- [codex-rs/ext/history-notes/src/backend.rs:1-167](file://codex-rs/ext/history-notes/src/backend.rs#L1-L167)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
+- [codex-rs/ext/guardian-v3/src/evidence.rs:1-200](file://codex-rs/ext/guardian-v3/src/evidence.rs#L1-L200)
+- [codex-rs/ext/guardian-v3/src/housekeeper.rs:1-200](file://codex-rs/ext/guardian-v3/src/housekeeper.rs#L1-L200)
+- [codex-rs/ext/guardian-v3/src/delivery.rs:1-147](file://codex-rs/ext/guardian-v3/src/delivery.rs#L1-L147)
+- [codex-rs/tui/src/pets/mod.rs:1-200](file://codex-rs/tui/src/pets/mod.rs#L1-L200)
+- [codex-rs/tui/src/pets/image_protocol.rs:1-200](file://codex-rs/tui/src/pets/image_protocol.rs#L1-L200)
+- [codex-rs/tui/src/render/highlight.rs:1-100](file://codex-rs/tui/src/render/highlight.rs#L1-L100)
 
 章节来源
 - [codex-rs/hooks/src/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
@@ -107,6 +118,7 @@ graph TB
 - 事件模块：为每个 Hook 事件定义输入结构、输出语义、预览摘要、运行流程与结果合并策略。
 - 注册表：聚合配置、创建引擎、提供列出 Hook、追加环境 Hook、切换执行器 Hook 的能力。
 - 类型与上下文：统一 Hook 函数签名、负载序列化、Hook 完成事件、Hook 上下文包装。
+- 评测指标与证据容量：Guardian v3 在影子评审场景下把 shadow board 通道数、post 数和 payload 字节数上报到宿主 metrics，并使用按 JSON 序列化后目标大小的优先截断策略。
 
 章节来源
 - [codex-rs/hooks/src/engine/mod.rs:1-200](file://codex-rs/hooks/src/engine/mod.rs#L1-L200)
@@ -116,9 +128,10 @@ graph TB
 - [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
 - [codex-rs/hooks/src/types.rs:1-152](file://codex-rs/hooks/src/types.rs#L1-L152)
 - [codex-rs/hooks/src/context.rs:1-18](file://codex-rs/hooks/src/context.rs#L1-L18)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
 
 ## 架构总览
-Hook 的执行流程由“事件驱动 + 处理器选择 + 调度执行”构成；扩展型 Hook 还可能通过 `ToolContributor` 或 `ExtensionRegistryBuilder` 把工具注册到工具层，再被上层调用。
+Hook 的执行流程由“事件驱动 + 处理器选择 + 调度执行”构成；扩展型 Hook 还可能通过 `ToolContributor` 或 `ExtensionRegistryBuilder` 把工具注册到工具层，再被上层调用。影子评审、证据路由、订阅与投递属于扩展侧对 Hook 上下文的增强能力，不改变基础命令式与 MCP 执行路径。
 
 ```mermaid
 sequenceDiagram
@@ -128,6 +141,7 @@ sequenceDiagram
     participant Dispatcher as "调度器"
     participant Runner as "命令运行时/MCP 执行器"
     participant Extension as "扩展工具贡献者"
+    participant GV3 as "Guardian v3 评测链路"
     participant External as "外部进程或 MCP 服务器"
 
     Caller->>Registry: 构造 Hooks(配置, ThreadId, MCP 执行器)
@@ -143,8 +157,9 @@ sequenceDiagram
         Runner->>External: 调用 MCP 工具并传参
         External-->>Runner: 返回文本结果
     end
-    note over Extension: ToolContributor/ExtensionRegistryBuilder 注册工具
-    Extension-->>Caller: 暴露 structured tools 契约
+    note over GV3: 影子评审新增 BoardSize.with_batch() 与 record()/stopped() 指标
+    GV3->>Runner: Housekeeper.route_next() 产出 routes 与 descriptions
+    ExtenderNote -->> Caller: ToolContributor/ExtensionRegistryBuilder 注册工具
     Runner-->>Engine: HandlerRunResult
     Engine-->>Caller: HookCompletedEvent / 业务结果
 ```
@@ -154,7 +169,8 @@ sequenceDiagram
 - [codex-rs/hooks/src/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mcp_runner.rs:1-183](file://codex-rs/hooks/src/engine/mcp_runner.rs#L1-L183)
-- [codex-rs/ext/history-notes/src/extension.rs:136-182](file://codex-rs/ext/history-notes/src/extension.rs#L136-L182)
+- [codex-rs/ext/guardian-v3/src/housekeeper.rs:1-200](file://codex-rs/ext/guardian-v3/src/housekeeper.rs#L1-L200)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
 
 ## 详细组件分析
 
@@ -278,15 +294,6 @@ classDiagram
         +mcp_executor
     }
 
-    class ConfiguredHandler {
-        +event_name
-        +matcher
-        +timeout_sec
-        +source_path
-        +kind
-        +execution_mode()
-    }
-
     class CommandHookRuntime {
         +schedule_async_hook(...)
         +schedule_async_task(future)
@@ -299,24 +306,44 @@ classDiagram
         +execute(call)
     }
 
+    class ShadowMetrics {
+        +stopped(stage)
+    }
+
+    class BoardSize {
+        +check_capacity(bytes)
+        +with_batch(channels,routes,texts)
+        +record(metrics)
+    }
+
+    class Housekeeper {
+        +route_next(snapshot,cancellation)
+        +shadow_size : BoardSize?
+        +cursor() : EvidenceCursor
+    }
+
+    class DeliveryInput {
+        +sources : Vec<RoutedOriginal>
+    }
+
     class LiveRetrievalBinding {
         +tool_names()
         +tools()
     }
 
-    class HistoryNotesExtension {
-        +on_thread_start()
-        +on_config_changed()
-        +contribute_thread_context()
-        +tools()
+    class AmbientPet {
+        +load(...)
+        +sync_notification(kind)
+        +image_enabled()
     }
 
     Hooks --> ClaudeHooksEngine : "组合"
-    ClaudeHooksEngine --> ConfiguredHandler : "持有"
     ClaudeHooksEngine --> CommandHookRuntime : "使用"
     ClaudeHooksEngine --> HookMcpExecutor : "调用"
+    Housekeeper --> BoardSize : "累积 payload 字节数"
+    BoardSize --> ShadowMetrics : "写入 channels/posts/payload_bytes 直方图"
+    Housekeeper --> DeliveryInput : "生成带证据的 context_input"
     LiveRetrievalBinding --> MessageBoardTools : "使用"
-    HistoryNotesExtension --> HttpBackend : "通过 HTTP 访问"
 ```
 
 图表来源
@@ -324,9 +351,11 @@ classDiagram
 - [codex-rs/hooks/src/engine/mod.rs:1-200](file://codex-rs/hooks/src/engine/mod.rs#L1-L200)
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/mcp.rs:1-30](file://codex-rs/hooks/src/mcp.rs#L1-L30)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
+- [codex-rs/ext/guardian-v3/src/housekeeper.rs:1-200](file://codex-rs/ext/guardian-v3/src/housekeeper.rs#L1-L200)
+- [codex-rs/ext/guardian-v3/src/delivery.rs:1-147](file://codex-rs/ext/guardian-v3/src/delivery.rs#L1-L147)
 - [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:1-101](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L1-L101)
-- [codex-rs/ext/history-notes/src/extension.rs:136-182](file://codex-rs/ext/history-notes/src/extension.rs#L136-L182)
-- [codex-rs/ext/history-notes/src/backend.rs:1-167](file://codex-rs/ext/history-notes/src/backend.rs#L1-L167)
+- [codex-rs/tui/src/pets/ambient.rs:1-200](file://codex-rs/tui/src/pets/ambient.rs#L1-L200)
 
 章节来源
 - [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
@@ -339,6 +368,7 @@ classDiagram
 - 命令执行使用平台特定的 PTY 或进程抽象，提高交互能力和可靠性。
 - MCP 调用会扣除信任验证耗时，保证整体超时预算不被子步骤耗尽。
 - message-board 只读工具的并行调用由 `MessageBoardTool::READ_ONLY` 控制；`SubscribedChannels` 也被视为可并行。
+- Guardian v3 影子 board 容量评估在写入新 channel 或 post 前一次性预检，避免后续失败导致通道或索引不一致；默认上限为 32 MiB，可在配置中以 `shadow_board_limit_mib` 覆盖。
 
 优化建议：
 - 尽量让长时间运行的任务使用异步 Hook。
@@ -346,6 +376,7 @@ classDiagram
 - 合理设置超时，避免远程 MCP 服务拖慢整个调用链。
 - 避免在同步 Hook 中执行重 IO。
 - 对于需要跨线程共享但仅读取的消息板查询，应复用只读工具。
+- 对影子评审证据批量，应先做 `with_batch()` 预检再创建 channel 或追加 post。
 
 [本节为一般性指导，不直接分析具体文件]
 
@@ -357,6 +388,7 @@ classDiagram
 - 利用 tracing 注解：MCP 工具调用带 trace 级别日志，便于定位远端调用问题。
 - 检查 Hook 输出溢出：当上下文过大时，引擎会将上下文溢出到文件，可通过输出溢出器获取实际文本。
 - 使用 Hook 清单：注册表暴露 `list_with_environment_hooks`，可列出所有处理器，包括未启用或未信任的处理器，帮助排查配置问题。
+- 使用 shadow metrics 指标：`codex.guardian_v3.shadow.board.channels`、`posts` 和 `payload_bytes` 直方图，以及 `codex.guardian_v3.shadow.worker_failure` 计数器可帮助判断评测指标是否成功上报和何时因 payload 超限停止。
 
 ### 测试方法
 - 单元测试覆盖：
@@ -368,12 +400,14 @@ classDiagram
 - 模拟执行器：
   - 使用 `HookEnvironmentExecutor` 模拟环境 Hook 执行。
   - 使用 `HookMcpExecutor` 模拟 MCP 工具调用。
+- 使用 shadow metrics fixture 验证复制计数：测试确认相同目的地重复出现的 route 只按去重后的 distinct destination 计数，而不同 source 仍累计为多条 post。
 
 章节来源
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mcp_runner.rs:1-183](file://codex-rs/hooks/src/engine/mcp_runner.rs#L1-L183)
 - [codex-rs/hooks/src/schema.rs:1-200](file://codex-rs/hooks/src/schema.rs#L1-L200)
 - [codex-rs/hooks/src/types.rs:1-152](file://codex-rs/hooks/src/types.rs#L1-L152)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs:1-29](file://codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs#L1-L29)
 
 ## 错误处理、日志与监控
 
@@ -386,12 +420,14 @@ classDiagram
 - 序列化失败会生成 Hook 完成事件，状态为失败，并附带错误消息。
 - 必需托管 Hook 加载失败会在注册阶段抛出错误，阻止会话启动。
 - message-board 工具会按 `BoardToolError::Model` 或 `PermissionDenied` 返回结构化错误，并在输出超限时报错。
+- Guardian v3 影子评审达到容量上限时返回 `PayloadLimit`，housekeeper 停止并记录 `payload_limit` 阶段的 worker 失败指标；投递过程中无法放入整条 original 的证据会改用 `truncated=true` 通知，并在 `message` 字段中保留尽可能多的原始文本。
 
 ### 日志与监控
 - 调度器对执行器作用域 Hook 失败记录警告日志。
 - MCP 工具调用带 trace 日志，包含服务器、工具名、超时秒数等字段。
 - Hook 完成事件包含运行摘要，适合上报指标和审计。
 - Guardian v2 分类结果通过 metrics 记录 outcome、context_mode、failure_reason、duration，并通过 analytics 携带 `classifier_turn_id`。
+- Guardian v3 影子评审每轮 route 结束后记录 `guardian_v3.housekeeping_routed`，标注 root_thread_id 和 cutoff ordinal。
 
 章节来源
 - [codex-rs/hooks/src/types.rs:1-152](file://codex-rs/hooks/src/types.rs#L1-L152)
@@ -400,6 +436,9 @@ classDiagram
 - [codex-rs/hooks/src/engine/discovery.rs:1-200](file://codex-rs/hooks/src/engine/discovery.rs#L1-L200)
 - [codex-rs/message-board/src/tools.rs:107-134](file://codex-rs/message-board/src/tools.rs#L107-L134)
 - [codex-rs/ext/guardian-v2/src/async_scorer/classification.rs:318-498](file://codex-rs/ext/guardian-v2/src/async_scorer/classification.rs#L318-L498)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
+- [codex-rs/ext/guardian-v3/src/delivery.rs:1-147](file://codex-rs/ext/guardian-v3/src/delivery.rs#L1-L147)
+- [codex-rs/ext/guardian-v3/src/host.rs:380-450](file://codex-rs/ext/guardian-v3/src/host.rs#L380-L450)
 
 ## 环境变量、工作目录与资源访问
 
@@ -417,12 +456,14 @@ classDiagram
 - 命令式 Hook 通过外部进程执行，权限取决于宿主系统和沙箱策略。
 - MCP 工具 Hook 由上层 MCP 层负责连接、就绪、策略、超时和 elicitation。
 - 环境 Hook 的执行契约要求实现者遵守超时、终止超时进程和限制捕获输出。
+- pets 子模块通过 CODEX_HOME 缓存 spritesheet、帧 PNG 与 Sixel 编码产物；内置 pet 的 assets 在加载前按需拉取，自定义 pet 直接读取用户数据目录，渲染失败会分解为终端写入错误与 asset 不可用错误两种原因。
 
 章节来源
 - [codex-rs/hooks/src/engine/command_runner.rs:1-200](file://codex-rs/hooks/src/engine/command_runner.rs#L1-L200)
 - [codex-rs/hooks/src/engine/mod.rs:1-200](file://codex-rs/hooks/src/engine/mod.rs#L1-L200)
 - [codex-rs/hooks/src/environment.rs:1-35](file://codex-rs/hooks/src/environment.rs#L1-L35)
 - [codex-rs/hooks/src/registry.rs:1-200](file://codex-rs/hooks/src/registry.rs#L1-L200)
+- [codex-rs/tui/src/pets/mod.rs:1-200](file://codex-rs/tui/src/pets/mod.rs#L1-L200)
 
 ## Hook 开发模板与最佳实践
 
@@ -482,26 +523,71 @@ Guardian v3 新增评审场景下的“live board”工具，供评审者在隔�
 - 只读与订阅：默认提供 `get_channels`、`list_threads`、`search_posts`、`read_thread`、`read_post`、`subscribed_channels` 只读工具，并扩展 `subscribe`、`unsubscribe` 订阅工具。
 - 独立绑定：`LiveRetrievalBinding` 绑定 `AgentMessageBoard`、`ThreadId` 和 `AgentPath`，要求底层 storage namespace 必须是 Guardian board 命名空间，否则构造函数返回错误。
 - 搜索参数路径：通过 `with_json_search("/original/payload/arguments")` 把 JSON 参数映射到消息板搜索接口，从而支持主题、频道、标签、搜索词及证据 ID 等过滤条件。
-- 权限约束：测试确认审查者只能改变自身订阅，不能篡改其他 actor 的订阅；非法目标（如把 thread ID 当 channel 订阅）会失败。
-- 默认引导：评测验证默认的 retrieval guidance 会提示模型使用 `guardian_board` 工具，而不是旧的历史对话提示。
+- 权限约束：审查者只能改变自身订阅；非法目标（如把 thread ID 当 channel 订阅）会失败，且不允许指定其他 target_agent。
+- 默认引导：评测验证默认的 retrieval guidance 会提示模型使用 `guardian_board` 工具，而不是旧的历史对话提示；即使显式配置 V2 history prompt，也不会重新出现在评审引导中。
+- 首次订阅返回：`subscribed_channels` 在当前 ActorInbox 尚未建立任何频道记录时返回列表为空；之后按页返回该 actor 的真实频道订阅，变更通过 watch channel 唤醒投递端重新扫描。
 
 工具契约来源：
 - 只读能力与并行语义来自 `MessageBoardTool::READ_ONLY`，其中 `SearchPosts`、`ReadThread`、`ReadPost` 支持并行。
 - `SubscribedChannels` 不在只读数组中，但 `supports_parallel_tool_calls` 明确允许其并行。
-- `subscribed_channels` 通过 SQL 查询当前调用者的活跃频道订阅，并按页返回。
-
-开发要点：
-- 不要在普通 agent board 上使用 `LiveRetrievalBinding`；它必须指向 Guardian board。
-- 对评审者来说，订阅变更只会影响该 reviewer，不会影响原证据作者或其他 review actor。
-- 工具参数应保持稳定的 JSON 结构，由上层 message-board 契约统一管理。
+- `subscribed_channels` 通过当前 ActorInbox 中的频道集合分页返回。
 
 章节来源
 - [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:1-101](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L1-L101)
 - [codex-rs/message-board/src/tools/selection.rs:5-23](file://codex-rs/message-board/src/tools/selection.rs#L5-L23)
 - [codex-rs/message-board/src/tools.rs:107-134](file://codex-rs/message-board/src/tools.rs#L107-L134)
 - [codex-rs/message-board/src/local/queries.rs:132-154](file://codex-rs/message-board/src/local/queries.rs#L132-L154)
-- [codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs:1-81](file://codex-rs/ext/guardian-v3/tests/retrieval/guidance.rs#L1-L81)
-- [codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs:1-160](file://codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs#L1-L160)
+- [codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs:1-122](file://codex-rs/ext/guardian-v3/tests/retrieval/subscriptions.rs#L1-L122)
+
+### Guardian v3 shadow mode 评测指标与证据容量
+
+#### shadow 评测指标采集入口
+影子评审的指标通过 `ShadowMetrics(Arc<dyn ExtensionMetrics>)` 维护，由宿主在 shadow 模式下随线程 store 插入；Housekeeper 启动前可根据 `shadow_board_limit_mib` 构造 `BoardSize`，并在每次 `route_next()` 循环结束后调用 `BoardSize::record(&metrics)` 上报本轮产出的 channel 数量、post 数量和 payload 字节数。任何失败都会调用 `metrics.stopped("payload_limit" | stage)`，把停止原因归类。
+
+指标含义：
+- `codex.guardian_v3.shadow.board.channels`：本轮涉及的目标频道数。
+- `codex.guardian_v3.shadow.board.posts`：本次待路由的 evidence copies。
+- `codex.guardian_v3.shadow.board.payload_bytes`：按“每条原文 × 不同目标频道数量”估算的 JSON payload 总字节。
+- `codex.guardian_v3.shadow.worker_failure`：影子 worker 因停止或错误终止的分类计数器。
+
+默认 board limit 为 32 MiB；`BoardSize::with_batch()` 先把目标频道列表用 `BTreeSet` 去重，只对 distinct destination 计算拷贝数，随后累加 `posts` 和 `payload_bytes`；超过剩余预算时返回 `PayloadLimit`，禁止继续创建 channel 或追加 post。
+
+#### 证据按序列化 JSON 大小优先截断的策略
+evidence 投递有两种截断路径：
+- 单条 original 放入 batch 后超出 model output budget：delivery 生成 `{sources: [{id, message_id, message: "", truncated: true}]}`，再用剩余 budget 反序列化 original、找出可裁剪的 text 字段并按体积从大到小逐步缩短，直到能装入 budget；若可裁剪文本不足，则退化为对整个 JSON 文本中间打 Marker。
+- 批量中某条记录放不进同批：`evidence_batch` 遇到首个无法加入的记录时提前 break，并把该条记录交给 `truncated_notification()` 单独生成通知，因此“保留累计摘要”的语义体现在 description 字段不会被整批丢弃，而正文可能被截断。
+
+`EvidenceId::request_id(channel)` 同样通过 `to_json_string_bounded((ordinal, channel), 512)` 计算 idempotency key，确保 housekeeper 与 delivery 对同一 `(channel, ordinal)` 保持一致的请求标识。
+
+#### channel 订阅首次返回累计摘要并在 housekeeper 持续更新的规则
+routing schema 的 `descriptions` 字段用于携带 channel 的 cumulative summary；housekeeper 每次收到 model 返回的描述后，仅对与 catalog 不一致的 channel 执行 `upsert_channel`，并且对新创建的 channel 名称计入 `added`，一起交给 `shadow_size.with_batch(catalog.len() + added, &routes, &texts)` 预检。这样既能保留累计摘要，又能在新增频道时纳入容量评估。
+
+章节来源
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs:1-29](file://codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs#L1-L29)
+- [codex-rs/ext/guardian-v3/src/evidence.rs:20-55](file://codex-rs/ext/guardian-v3/src/evidence.rs#L20-L55)
+- [codex-rs/ext/guardian-v3/src/delivery.rs:1-147](file://codex-rs/ext/guardian-v3/src/delivery.rs#L1-L147)
+- [codex-rs/ext/guardian-v3/src/housekeeper.rs:240-353](file://codex-rs/ext/guardian-v3/src/housekeeper.rs#L240-L353)
+- [codex-rs/ext/guardian-v3/src/host.rs:380-450](file://codex-rs/ext/guardian-v3/src/host.rs#L380-L450)
+
+### TUI 宠物附加图像输出与终端能力校验
+pets 子模块不属于核心 Hook 回调，但它演示了“终端附加图像输出”的实现方式，Hook 开发者可参照其渲染管线思路。
+
+- `AmbientPet` 管理选中 pet、终端协议支持快照、帧路径、Sixel 目录、通知状态、动画起点与开关；`set_notification(kind, body)` 与 `sync_notification(kind)` 分别用于初次覆盖和刷新，过期的 waiting/review/failed 通知会依据各自 lifetime 自动失效。
+- `PetNotificationKind` 枚举 `Running`、`Waiting`、`Review`、`Failed`，并为每种状态映射动画名、label、fallback body 和存活时长；这些状态驱动宠物精灵图的帧选择，但不负责弹窗或 popovers 的控制。
+- `render_ambient_pet_image` 与 `render_pet_picker_preview_image` 通过虚拟 image ID 和全屏虚拟图像基址，把选定帧转换成 Kitty 放置命令或 Sixel 二进制缓存；`render_pet_image` 负责删除上一帧 Kitty 引用、清除上一块 Sixel 区域，并保留备用 kitty_id 以避免画面在重绘间隙闪烁。
+- `ImageProtocol`、`KittyPlacement`、`kitty_move_image`、`kitty_transmit_png_with_id`、`kitty_transmit_png_file_with_id`、`detect_pet_image_support`、`sixel_frame` 与 `encode_rgba` 共同完成 Kitty/Ghostty/WezTerm/iTerm2 等终端能力探测、PNG base64 分块上传、虚像坐标覆盖、Sixel 缩放与缓存写入。
+- `ensure_builtin_pack_for_pet` 会在正式加载前把内置 spritesheet 拉取至 CODEX_HOME 缓存，使第一次预览失败发生在资产边界而非更深层的图片加载环节。
+
+Hook 开发者应注意：
+- 附加图像渲染属于 `tui/pets` 子系统，不是 Hook 回调的一部分。
+- 终端能力由 `PetImageSupport` 快照决定，重建 `AmbientPet` 会丢失动画时序连续性，应复用同一实例。
+- 渲染错误区分为 `Terminal(std::io::Error)` 和 `Asset(anyhow::Error)`，上层应据此决定是否降级为纯文本。
+
+章节来源
+- [codex-rs/tui/src/pets/mod.rs:1-200](file://codex-rs/tui/src/pets/mod.rs#L1-L200)
+- [codex-rs/tui/src/pets/ambient.rs:1-200](file://codex-rs/tui/src/pets/ambient.rs#L1-L200)
+- [codex-rs/tui/src/pets/image_protocol.rs:1-200](file://codex-rs/tui/src/pets/image_protocol.rs#L1-L200)
 
 ### history-notes 扩展的数据访问契约
 history-notes 扩展提供“历史恢复”和“私有笔记”两个工具命名空间，供模型在上下文窗口重置或滚动时继续执行任务，而不向用户披露实现细节。
@@ -566,6 +652,21 @@ Hook 开发启示：
 - [codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs:1-36](file://codex-rs/ext/guardian-v2/src/async_scorer/conversation_admission_tests.rs#L1-L36)
 - [codex-rs/ext/guardian-v2/src/async_scorer/classification.rs:318-498](file://codex-rs/ext/guardian-v2/src/async_scorer/classification.rs#L318-L498)
 - [codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs:1-95](file://codex-rs/ext/guardian-v2/src/async_scorer/wrapper_lag.rs#L1-L95)
+
+### TUI 主题与样式定制：渲染器单例生命周期备注
+`highlight.rs` 持有五个进程级单例：`SYNTAX_SET`、`THEME`、`THEME_REVISION`、`THEME_OVERRIDE` 和 `CODEX_HOME`。其设计约定是：在最终配置解析完成后调用 `set_theme_override` 一次性写入 `THEME_OVERRIDE` 和 `CODEX_HOME`，并用它填充 `THEME`；此后 `set_syntax_theme` 与 `current_syntax_theme` 负责运行时交换和快照，渲染函数统一经 `theme_lock()` 读取主题，`THEME_REVISION` 用于在主题替换后失效已渲染 content cache。
+
+本组的修改集中在语法高亮单例与 theme_override 缓存失效逻辑：  
+- `THEME_OVERRIDE` 是 write-once 配置，只记录用户持久化偏好，不会影响运行时主题切换。  
+- 渲染缓存失效依赖 `THEME_REVISION` 递增；只要主题发生交换，已有 cached 的高亮结果就会因 revision 不匹配而被重新渲染。  
+- 通用渲染器保留配置的 foreground，因为上层可能在带阴影表面上绘制；ANSI 颜色仍由终端调色板拥有。  
+- 输入大小或行宽超出阈值时返回 `None`，由调用者回退为纯文本。
+
+关于是否“与本组 W109 对话宽度配置快照形成关联”：现有 `highlight.rs` 和 `renderable.rs` 未直接耦合对话宽度快照——宽度由 `RenderableItem` 及其调用方的 `desired_width` 决定。主题的 active value 与 revision 仍然受 `OnceLock`/`AtomicU64` 守护，因此除非主题再次被交换，否则宽度变化不会自行导致高亮缓存失效。若 W109 引入的是对话宽度层面的渲染布局变更，应认为它影响 layout 而非 `highlight.rs` 的单例生命周期；只有真正重新调用 `set_syntax_theme` 或 `set_theme_override` 才会改变 `THEME`/`THEME_REVISION`/`THEME_OVERRIDE`。
+
+章节来源
+- [codex-rs/tui/src/render/highlight.rs:1-100](file://codex-rs/tui/src/render/highlight.rs#L1-L100)
+- [codex-rs/tui/src/render/renderable.rs:1-100](file://codex-rs/tui/src/render/renderable.rs#L1-L100)
 
 ## 常见问题与排障
 
@@ -640,7 +741,43 @@ Hook 开发启示：
 - [codex-rs/ext/guardian-v3/src/retrieval_tools.rs:38-96](file://codex-rs/ext/guardian-v3/src/retrieval_tools.rs#L38-L96)
 - [codex-rs/message-board/src/local/queries.rs:132-154](file://codex-rs/message-board/src/local/queries.rs#L132-L154)
 
-### 问题六：history-notes 工具返回错误或无数据
+### 问题六：Guardian v3 shadow mode 指标或 board 容量异常
+可能原因：
+- 未处于 shadow 模式，`ShadowMetrics` 未被插入线程 store。
+- `shadow_board_limit_mib` 配置过小，导致首次路由失败报 `payload_limit`。
+- route 中包含重复 destination，导致 `posts` 与 `payload_bytes` 被误计；去重后仍超限时才真正失败。
+- channel 描述新增但未走 `with_batch(catalog.len()+added,...)`，新 channel 的 payload 未计入容量。
+
+排查步骤：
+- 确认 `Host::on_thread_ready` 已在 shadow 场景下插入 `ShadowMetrics`。
+- 使用指标 `channels`、`posts`、`payload_bytes` 与 `worker_failure` 联合诊断。
+- 确认 `Housekeeper::route_next()` 中 `shadow_size` 在批次结束后写回下一轮容量。
+- 检查路由返回值是否按 schema 包含 distinct destinations 和 descriptions。
+
+章节来源
+- [codex-rs/ext/guardian-v3/src/shadow_metrics.rs:1-111](file://codex-rs/ext/guardian-v3/src/shadow_metrics.rs#L1-L111)
+- [codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs:1-29](file://codex-rs/ext/guardian-v3/src/shadow_metrics_tests.rs#L1-L29)
+- [codex-rs/ext/guardian-v3/src/housekeeper.rs:240-353](file://codex-rs/ext/guardian-v3/src/housekeeper.rs#L240-L353)
+- [codex-rs/ext/guardian-v3/src/host.rs:380-450](file://codex-rs/ext/guardian-v3/src/host.rs#L380-L450)
+
+### 问题七：宠物动画在部分终端不显示
+可能原因：
+- 终端不支持 Kitty/Ghostty/WezTerm 图形命令，也未回退到 Sixel。
+- spritesheet 尚未缓存，资产加载失败。
+- 渲染状态残留了上一帧 Kitty id 或 Sixel 清理区域。
+
+排查步骤：
+- 打印 `PetImageSupport` 与 `ImageProtocol`，确认当前解析结果为 Kitty 还是 Sixel。
+- 确认 `$CODEX_HOME/cache/tui-pets/<pet-id>/frame-cache` 中存在帧目录和 Sixel 缓存。
+- 检查 `AmbientPet::set_animations_enabled` 是否被关闭，以及 `notification` 是否仍在过期时间内。
+- 关注 `PetImageRenderError` 中的 Terminal/Asset 分类，分别排查 crossterm 写入错误与 asset 不可用错误。
+
+章节来源
+- [codex-rs/tui/src/pets/mod.rs:1-200](file://codex-rs/tui/src/pets/mod.rs#L1-L200)
+- [codex-rs/tui/src/pets/ambient.rs:1-200](file://codex-rs/tui/src/pets/ambient.rs#L1-L200)
+- [codex-rs/tui/src/pets/image_protocol.rs:1-200](file://codex-rs/tui/src/pets/image_protocol.rs#L1-L200)
+
+### 问题八：history-notes 工具返回错误或无数据
 可能原因：
 - 扩展未启用：token_budget.use_history_notes_extension 为 false，或非 OpenAI provider，或认证不在 codex backend。
 - 参数为空对象但仍被解析：tools 会容忍空字符串参数，并将其视作 `{}`。
@@ -664,6 +801,7 @@ Hook 开发启示：
 - 插件 Hook 由插件 bundle 声明，并通过插件源加载。
 - 环境 Hook 由环境所有者注入，不来自用户配置。
 - 扩展工具由 `ExtensionRegistryBuilder` 注册，如 history-notes 的 lifecycle/config/prompt/tool contributor。
+- pets 资产按内置 pack 与自定义 pet 拆分：内置 spritesheet 拉取至 CODEX_HOME 缓存，自定义 pet 数据位于 `$CODEX_HOME/pets/<pet-id>`，渲染时不触及持久化选择。
 
 ### 发布
 - 插件 Hook 随插件一起发布，需要保证配置与处理器一致性。
@@ -671,14 +809,23 @@ Hook 开发启示：
 - MCP 工具 Hook 需要上游 MCP 服务器提供稳定的工具接口。
 - Guardian v3 retrieval tools 应由宿主安装到隔离评审注册表，并传入 `LiveRetrievalBinding`。
 - history-notes 工具需依赖 OpenAI model provider、auth manager 和 HTTP client factory。
+- shadow mode 指标的 `ExtensionMetrics` 实例应在 shadow 模式的 `on_thread_start` 中插入，以便 host 正确写入 histogram 和 failure counter。
 
 ### 分发
 - 通过配置层栈分发用户/项目 Hook。
 - 通过插件分发内置 Hook。
 - 通过环境注入分发受限 Hook。
 - 通过扩展注册表分发 structued tool 契约，并由上游消费方暴露工具名和 schema。
+- 终端图像协议支持由运行期终端决定，不随 Hook 或配置发布；TUI 仅在 load 时记录 `PetImageSupport` 快照。
 
 [本节为概念性指导，不直接分析具体文件]
 
 ## 结论
-Codex Hook 系统通过清晰的处理器分类、事件驱动的执行模型、严格的 schema 约束和可扩展的 MCP 抽象，为 CLI 扩展提供了强大而安全的机制；同时，Guardian v3、Guardian v2 和 history-notes 等扩展展示了如何把 Hook、消息板、扩展工具和本地状态有机结合。开发者应根据业务需求选择合适的 Hook 类型，重视超时、并发、输出控制和错误处理，并使用清单、日志、事件和测试手段保障稳定性。对于远程 MCP、消息板和后端 HTTP 集成，务必关注参数结构、信任校验、身份隔离和超时预算，确保 Hook 行为可预测、可观测、可维护。
+Codex Hook 系统通过清晰的处理器分类、事件驱动的执行模型、严格的 schema 约束和可扩展的 MCP 抽象，为 CLI 扩展提供了强大而安全的机制；同时，Guardian v3、Guardian v2 和 history-notes 等扩展展示了如何把 Hook、消息板、扩展工具和本地状态有机结合。本次补充明确了以下内容：
+- Guardian v3 shadow 评测指标通过 `ShadowMetrics` 与 `BoardSize` 上报通道数、post 数和 payload 字节数，并在容量超限或 worker 失败时以 `payload_limit` 阶段分类。
+- evidence 投递优先按 JSON 序列化后字节预算逐字段裁剪，整体放不下时退回 `truncated=true` 通知；route 的 channel 描述作为累计摘要保留，新频道名称会纳入 with_batch 容量预检。
+- subscription 首次返回空列表，随后按 ActorInbox 的真实频道集合分页返回；变更通过 watch channel 通知投递端刷新，且只允许当前 reviewer 修改自己的订阅。
+- pets 子模块演示了附加图像输出、终端能力校验、Kitty/Sixel 双协议渲染和资产缓存策略，但其行为归属 TUI，不作为核心 Hook 回调。
+- highlight 的单例 `THEME`、`THEME_OVERRIDE`、`THEME_REVISION` 仍以 OnceLock/AtomicU64 守护；只有主题被交换时才失效缓存，W109 对话宽度快照本身不改变高亮单例生命周期。
+
+开发者应根据业务需求选择合适的 Hook 类型，重视超时、并发、输出控制和错误处理，并使用清单、日志、事件、指标和测试手段保障稳定性。对于远程 MCP、消息板、影子评审和后端 HTTP 集成，务必关注参数结构、信任校验、身份隔离、payload 预算和超时预算，确保 Hook 行为可预测、可观测、可维护。

@@ -7,11 +7,13 @@
 - [agent/api.rs](file://codex-rs/core/src/agent/api.rs)
 - [agent/control.rs](file://codex-rs/core/src/agent/control.rs)
 - [agent/turn_metrics.rs](file://codex-rs/core/src/agent/turn_metrics.rs)
-- [agent/control/spawn.rs](file://codex-rs/core/src/agent/control/spawn.rs)
-- [agent/control/runtime.rs](file://codex-rs/core/src/agent/control/runtime.rs)
-- [agent/control/residency.rs](file://codex-rs/core/src/agent/control/residency.rs)
-- [agent/control/delivery.rs](file://codex-rs/core/src/agent/control/delivery.rs)
-- [agent_communication.rs](file://codex-rs/core/src/agent_communication.rs)
+- [turn-milestones/lib.rs](file://codex-rs/turn-milestones/src/lib.rs)
+- [turn-milestones/Cargo.toml](file://codex-rs/turn-milestones/Cargo.toml)
+- [turn-milestones/BUILD.bazel](file://codex-rs/turn-milestones/BUILD.bazel)
+- [turn-milestones/milestones_tests.rs](file://codex-rs/turn-milestones/src/milestones_tests.rs)
+- [core/turn_timing/milestones.rs](file://codex-rs/core/src/turn_timing/milestones.rs)
+- [core/turn_timing.rs](file://codex-rs/core/src/turn_timing.rs)
+- [core/tasks/mod.rs](file://codex-rs/core/src/tasks/mod.rs)
 - [context/realtime_delegation.rs](file://codex-rs/core/src/context/realtime_delegation.rs)
 - [realtime_history/handoff.rs](file://codex-rs/core/src/realtime_history/handoff.rs)
 - [guardian/attached_review.rs](file://codex-rs/core/src/guardian/attached_review.rs)
@@ -24,16 +26,18 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与容量特性](#性能与容量特性)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
-10. [附录：配置参考](#附录配置参考)
+6. [Turn 关键里程碑跟踪](#turn-关键里程碑跟踪)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能与容量特性](#性能与容量特性)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
+11. [附录：配置参考](#附录配置参考)
 
 ## 引言
 本文围绕 Codex Core 中的 Agent 生命周期管理进行系统性说明。重点覆盖以下方面：
 - Agent 的创建、恢复、启动、运行和销毁流程；
 - 子代理回合追踪，包括首次/后续/恢复回合及结束状态的遥测标记；
+- Turn 关键里程碑观测 API（`codex-turn-milestones`），包括候选匹配、一次性抢占所有权与安全投递；
 - 实时会话委托能力：从转录封送、传递到确认落盘的完整链路；
 - AgentConfig 的关键配置维度，包括模型选择、权限、网络策略、沙箱等；
 - Agent 状态转换机制，从初始化到活跃再到终止；
@@ -42,7 +46,7 @@
 - Guardian 附属审查在请求审批时的上下文准备与调用；
 - 生命周期钩子与扩展点，以及最佳实践建议。
 
-本说明以 `codex-rs/core/src/agent` 为核心，结合实时会话委托与附属审查的数据结构，同时保留对现有状态机、线程调度、驻留机制和配置系统的说明。
+本说明以 `codex-rs/core/src/agent` 为核心，结合新增的独立里程碑 crate `codex-rs/turn-milestones`、实时会话委托与附属审查的数据结构，同时保留对现有状态机、线程调度、驻留机制和配置系统的说明。
 
 ## 项目结构
 Agent 子系统位于 `codex-rs/core/src/agent`，并与其他核心模块协作：
@@ -56,7 +60,11 @@ Agent 子系统位于 `codex-rs/core/src/agent`，并与其他核心模块协作
 - `status.rs` 将底层事件映射为 Agent 状态；
 - 配套通信基础设施在 `core/src/agent_communication.rs`。
 
-除 Agent 本身外，本次新增文档能力涉及：
+本轮新增并纳入文档范围的里程碑观测体系由两个层次构成：
+- `codex-rs/turn-milestones`：提供与 turn 执行路径解耦的里程碑注册、Watch 抢占与观察器投递；
+- `core/src/turn_timing/milestones.rs`：在 turn 时序锁之上做候选捕获、采样文本关联和 `MilestoneObservation<TurnCriticalPath>` 构建。
+
+除 Agent 本身外，本次新增文档能力还涉及：
 - `context/realtime_delegation.rs`：封装实时委托的结构化用户片段、转义、截断与来源标注；
 - `realtime_history/handoff.rs`：维护实时历史状态、话术封送、保留帧、预留/确认与回退；
 - `guardian/attached_review.rs`：保存附属审查器准备结果、授权修订、预评估和最终裁决调用。
@@ -74,6 +82,11 @@ graph TB
         CRESIDENCY["agent/control/residency.rs"]
         CDL["agent/control/delivery.rs"]
         COMM["agent_communication.rs"]
+    end
+
+    subgraph "Turn 关键里程碑"
+        TMCRATE["turn-milestones<br/>codex_turn_milestones"]
+        COREMS["core/turn_timing/milestones.rs"]
     end
 
     subgraph "实时会话委托"
@@ -98,6 +111,9 @@ graph TB
     AC --> COMM
     AC --> RTDEL
     AC --> RTHANDOFF
+    AC --> COREMS
+    COREMS --> TMCRATE
+    COREMS --> COREMS
     ATTACHED --> AC
     CSPAWN --> CFG
     CRUNTIME --> CFG
@@ -106,6 +122,8 @@ graph TB
 **图表来源**  
 - [agent/mod.rs:1-16](file://codex-rs/core/src/agent/mod.rs#L1-L16)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
+- [turn-milestones/lib.rs:1-173](file://codex-rs/turn-milestones/src/lib.rs#L1-L173)
+- [core/turn_timing/milestones.rs:1-279](file://codex-rs/core/src/turn_timing/milestones.rs#L1-L279)
 - [context/realtime_delegation.rs:1-191](file://codex-rs/core/src/context/realtime_delegation.rs#L1-L191)
 - [realtime_history/handoff.rs:1-543](file://codex-rs/core/src/realtime_history/handoff.rs#L1-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
@@ -115,7 +133,7 @@ graph TB
 - [agent/mod.rs:1-16](file://codex-rs/core/src/agent/mod.rs#L1-L16)
 
 ## 核心组件
-本节聚焦 Agent 生命周期相关的最关键抽象，并补充本次新增的追踪、委托与附属审查组件。
+本节聚焦 Agent 生命周期相关的最关键抽象，并补充本次新增的里程碑观测、追踪、委托与附属审查组件。
 
 | 组件 | 职责 | 关键行为 |
 |---|---|---|
@@ -128,6 +146,14 @@ graph TB
 | `AgentMessage` / `MessageDeliveryMode` | 区分明文/加密消息及投递模式 | QueueOnly 不唤醒工作，TriggerTurn 可触发新轮次 |
 | `PendingAgentMessage` / `MessageDelivery` | 持久化的待投递消息及其发布/消费生命周期 | 通过观察者回调记录消息生命周期 |
 | `SubagentTurnTracker`（内部） | 跟踪原生 spawn 子线程的回合 | 区分初始、后续、恢复回合；仅在一次有效尝试中记录最多一个结束状态 |
+| `TurnMilestoneWatches<T>` | 将一个注册分配给首个绑定它的 turn | 每个注册只能被 `take()` 一次，转为 `ActiveMilestoneWatches<T>` |
+| `MilestoneWatches` | 注册 assistant_text 与 direct_apps_tool_start 观测 | 每项可选项各自绑定一个 `Watch<P>` |
+| `AssistantTextCandidate` | Assistant 输出候选 | `text`、可选 `response_id`、稳定 `item_id` |
+| `DirectAppsToolStart` | 直接应用工具调用的资源 URI 判定 | 快速、无副作用的匹配 |
+| `MilestoneSourceId` | 带 source ID 的里程碑来源 | `AssistantText{response_id, item_id}` / `DirectToolStart{call_id, resource_uri, response_attempt_id}` |
+| `MilestoneObservation<T>` | 携带 cutoff、elapsed 与 critical_path 的观察结果 | 在时序锁外同步交给 observer |
+| `AssistantText` / `Watch<AssistantText>` | assistant 文本题材 Watch | `matches(candidate)` + 抢占式 `try_claim()` |
+| `Watch<DirectAppsToolStart>` | 工具起始 Watch | `matches(resource_uri)` + 抢占式 `try_claim()` |
 | `RealtimeDelegation` | 封装实时会话委托的用户片段 | 固定字节上限、转录转义、区间来源过滤、XML 序列化字段 |
 | `RealtimeHistoryState` / `PreparedRealtimeInput` | 维护实时历史状态与已准备的委托输入 | 恢复会话、封送话术、分配源事件、预留与确认 handoff |
 | `AttachedApproval` | 保存附属审查的准备结果与第一次授权 | 延迟预评估、重新保留、构建审阅轮次并最终执行裁决 |
@@ -138,17 +164,20 @@ graph TB
 - [agent/api.rs:1-200](file://codex-rs/core/src/agent/api.rs#L1-L200)
 - [agent/control.rs:1-200](file://codex-rs/core/src/agent/control.rs#L1-L200)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
+- [turn-milestones/lib.rs:1-173](file://codex-rs/turn-milestones/src/lib.rs#L1-L173)
+- [core/turn_timing/milestones.rs:1-279](file://codex-rs/core/src/turn_timing/milestones.rs#L1-L279)
 - [context/realtime_delegation.rs:1-191](file://codex-rs/core/src/context/realtime_delegation.rs#L1-L191)
 - [realtime_history/handoff.rs:1-543](file://codex-rs/core/src/realtime_history/handoff.rs#L1-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
 
 ## 架构总览
-Agent 的生命周期由三层协作驱动，本轮更新进一步引入子代理回合遥测、实时会话委托与附属审查三类增强：
+Agent 的生命周期由三层协作驱动，本轮更新进一步引入子代理回合遥测、Turn 关键里程碑观测、实时会话委托与附属审查四类增强：
 1. 调用方通过 `AgentControl` 发起派生、恢复或消息；
-2. `LocalAgentControl` 与 `LocalAgentRuntime` 准备父子关系、历史、工具、权限、执行策略、实时历史与附属审查；
+2. `LocalAgentControl` 与 `LocalAgentRuntime` 准备父子关系、历史、工具、权限、执行策略、实时历史、附属审查与 Milestone 注册；
 3. 子 Agent 创建过程中，`turn_metrics` 记录 native spawn 线程的回合开始与结束；
-4. 实时输入经 `RealtimeHistoryState` 封送为委托文本，再通过 `FinishedRealtimeInput` 或手递过程写入历史；
-5. 需要批准的操作由 `AttachedApproval` 准备 reviewer、授权修订与评审轮次。
+4. Turn 阶段通过 `bind_milestone_watches` 把注册转移至当前 turn，随后由 `track_sampled_text`、`match_published_assistant_text`、工具派发等路径调用匹配逻辑；
+5. 真实输入经 `RealtimeHistoryState` 封送为委托文本，再通过 `FinishedRealtimeInput` 或手递过程写入历史；
+6. 需要批准的操作由 `AttachedApproval` 准备 reviewer、授权修订与评审轮次。
 
 ```mermaid
 sequenceDiagram
@@ -160,6 +189,8 @@ sequenceDiagram
     participant Registry as "AgentRegistry"
     participant Residency as "V2Residency"
     participant Telemetry as "SubagentTurnStatus"
+    participant Milestones as "TurnMilestoneWatches"
+    participant TurnTiming as "TurnTimingState"
     participant History as "RealtimeHistoryState"
     participant Review as "AttachedApproval"
 
@@ -175,6 +206,9 @@ sequenceDiagram
     end
     Note over Telemetry: "subagent 首次/后续/恢复回合与结束状态"
     Telemetry-->>Control: "Started/Completed/Failed/Interrupted/Suspended"
+    Control->>Milestones: "注册 TurnMilestoneWatches"
+    Milestones-->>TurnTiming: "首次 take() 得到 ActiveMilestoneWatches"
+    Note over Milestones,TurnTiming: "cutoff/elapsed/critical_path 在观测阶段构造"
     History->>Control: "prepare_handoff()/prepare_carryover()"
     Control-->>Caller: "返回 LiveAgent / PreparedRealtimeInput / DeliveryReceipt"
     Review->>Control: "attempt(prepare_verdict_turn)"
@@ -186,6 +220,8 @@ sequenceDiagram
 - [agent/control.rs:1-200](file://codex-rs/core/src/agent/control.rs#L1-L200)
 - [agent/control/spawn.rs:600-972](file://codex-rs/core/src/agent/control/spawn.rs#L600-L972)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
+- [turn-milestones/lib.rs:84-173](file://codex-rs/turn-milestones/src/lib.rs#L84-L173)
+- [core/turn_timing/milestones.rs:37-100](file://codex-rs/core/src/turn_timing/milestones.rs#L37-L100)
 - [realtime_history/handoff.rs:100-543](file://codex-rs/core/src/realtime_history/handoff.rs#L100-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
 
@@ -257,7 +293,7 @@ flowchart TD
 - [agent/control/spawn.rs:237-600](file://codex-rs/core/src/agent/control/spawn.rs#L237-L600)
 
 ### 子代理回合追踪与遥测
-新增 `agent/turn_metrics.rs` 用于记录原生 spawn 子线程的回合生命周期。该模块不替代主循环状态机，而是在扩展数据中对已识别的子线程 turn 附加结构化遥测标记。
+`agent/turn_metrics.rs` 用于记录原生 spawn 子线程的回合生命周期。该模块不替代主循环状态机，而是在扩展数据中对已识别的子线程 turn 附加结构化遥测标记。
 
 关键点：
 - `register_thread` 仅在 `SessionSource::SubAgent(SubAgentSource::ThreadSpawn{..})` 且通过 `InitialHistory` 携带信息时才注册 `SpawnedThread`；
@@ -499,6 +535,128 @@ flowchart TD
 - [agent/control/runtime.rs:200-385](file://codex-rs/core/src/agent/control/runtime.rs#L200-L385)
 - [agent/control/residency.rs:1-200](file://codex-rs/core/src/agent/control/residency.rs#L1-L200)
 
+## Turn 关键里程碑跟踪
+本轮新增独立 crate `codex-turn-milestones`（包名 `codex_turn_milestones`），对外暴露一组 minimal 且线程安全的里程碑观测 API，使主机端可以在不修改 turn 主路径时序锁的情况下插入自定义观测点。
+
+### 设计边界
+该 crate 的定位是“单个 turn 上一个里程碑源一条可选 Watch”：
+- 每条 Watch 保存谓词和独立的 one-shot latch；
+- 多个并发候选可以同时通过谓词判定，只有其中一个能通过抢占取得该 Watch 的所有权；
+- `MilestoneObservation<T>` 持有 `thread_id`、`turn_id`、`source`、`cutoff`、`elapsed` 和 `critical_path`，由调用方在时序锁之外同步调用 `deliver`，再交由注册的 observer 处理。
+
+crate 的编译依赖仅为 `codex-protocol::ThreadId`，因此不包含任何 turn 时序锁、analytics 或 tokio 细节；这些由上层 `core` 层补齐。
+
+```mermaid
+flowchart TD
+    Register["TurnMilestoneWatches::new(watches, observer)"] --> Bind["首个绑定 turn.take()<br/>转为 ActiveMilestoneWatches"]
+    Bind --> Access["assistant_text() / direct_apps_tool_start()"]
+    Access --> Match["Watch<P>::matches(candidate)"]
+    Match --> Claim{"try_claim() 抢占"}
+    Claim -->|成功| Deliver["deliver(MilestoneObservation)"]
+    Claim -->|失败| Skip["丢弃本候选"]
+    Deliver --> Observer["调用方注册的 observer"]
+```
+
+**图表来源**  
+- [turn-milestones/lib.rs:84-173](file://codex-rs/turn-milestones/src/lib.rs#L84-L173)
+
+### 对外数据类型与 API
+
+| 名称 | 类型 | 作用 |
+|---|---|---|
+| `MilestoneWatches` | struct | 每个 field 都是 `Option<...>`，分别代表 assistant text 与 direct apps tool 起点 |
+| `AssistantText` | new(predicate) | 用 `Fn(AssistantTextCandidate<'_>) -> bool` 构造 |
+| `AssistantTextCandidate` | struct | 保存 `text`、可选 `response_id`、稳定 `item_id` |
+| `DirectAppsToolStart` | new(predicate) | 用 `Fn(&str) -> bool` 构造资源 URI 判定 |
+| `MilestoneSourceId` | enum | 携带 `AssistantText{response_id, item_id}` 或 `DirectToolStart{call_id, resource_uri, response_attempt_id}` |
+| `MilestoneObservation<T>` | struct | 含 `thread_id`、`turn_id`、`source`、`cutoff`、`elapsed`、`critical_path` |
+| `TurnMilestoneWatches<T>` | new + take | 把一个注册提供给首个取得它的 turn |
+| `ActiveMilestoneWatches<T>` | assistant_text / direct_apps_tool_start / deliver | 取出后的激活态，保存 predicate、one-shot latch 与 observer |
+| `Watch<P>` | matches + try_claim | predicate 匹配 + 抢占式原子 latch |
+
+**章节来源**  
+- [turn-milestones/lib.rs:1-173](file://codex-rs/turn-milestones/src/lib.rs#L1-L173)
+- [turn-milestones/Cargo.toml:1-17](file://codex-rs/turn-milestones/Cargo.toml#L1-L17)
+- [turn-milestones/BUILD.bazel:1-6](file://codex-rs/turn-milestones/BUILD.bazel#L1-L6)
+
+### 抢占与观测者语义
+`Watch<AssistantText>` 与 `Watch<DirectAppsToolStart>` 的行为遵循以下约定：
+- `matches` 不负责改变状态，可在时序锁内安全反复调用；
+- `try_claim` 使用 `AtomicBool::swap(false, Relaxed)` 决定唯一消费者；
+- 一旦被占用，对应的 `ActiveMilestoneWatches` getter 会通过 `is_pending()` 返回 `None`；
+- 观测者的回调必须尽快返回；耗时异步工作应在 observer 内部继续派发，不应阻塞 turn 主线；
+- 测试覆盖了单次 `take()` 只能被一个 turn 取得，以及同一 watch 被并发 `matches` 后只有一个线程能成功 `try_claim` 的场景。
+
+**章节来源**  
+- [turn-milestones/src/milestones_tests.rs:1-64](file://codex-rs/turn-milestones/src/milestones_tests.rs#L1-L64)
+
+### 与原 `core/src/turn_timing/milestones.rs` 的关系
+上层 `core/turn_timing/milestones.rs` 是里程碑 API 的消费者和 turn 绑定层：
+- 通过 `pub use` 导出 `AssistantText`、`AssistantTextCandidate`、`DirectAppsToolStart`、`MilestoneSourceId`、`MilestoneWatches`；
+- 定义类型别名：
+  - `TurnMilestoneWatches = codex_turn_milestones::TurnMilestoneWatches<TurnCriticalPath>`；
+  - `MilestoneObservation = codex_turn_milestones::MilestoneObservation<TurnCriticalPath>`；
+  - `ActiveMilestoneWatches = codex_turn_milestones::ActiveMilestoneWatches<TurnCriticalPath>`。
+- `TurnTimingState::bind_milestone_watches` 调用 `registration.take()`，并把结果存入 `OnceLock<Box<BoundMilestoneWatches>>`，从而保证每个 turn 最多绑定一次；
+- `MilestoneCapture::capture` 在 turn profile state 的临界区内判断 `completed_profile`、最近一次迁移时间、最近一次里程碑时间和取消信号，只有在截止窗口内且 `watch.try_claim()` 成功时才构造 `MilestoneObservation<TurnCriticalPath>`；
+- `SampledTextScope` 负责在 response_id 到达前后维护采样响应，并阻止重复项进入候选；
+- `match_published_assistant_text` 在 Agent 消息 delta、ItemStarted/ItemCompleted 事件中构建 `AssistantTextCandidate`，并由 `MatchedAssistantText::capture` 调用 `milestones.rs` 内部的 `MilestoneCapture`；
+- 工具起止路径由 `MilestoneSourceId::DirectToolStart` 承载，包含 call_id、resource_uri 以及 provider response ID 可能稍晚到达时的 local `response_attempt_id`。
+
+```mermaid
+graph TB
+    Caller["调用方<br/>tasks/session"] --> TM["TurnMilestoneWatches<T>"]
+    TM --> Take["首次 bind_milestone_watches().take()"]
+    Take --> BW["BoundMilestoneWatches"]
+    BW --> AT["assistant_text()<br/>Watch&lt;AssistantText&gt;"]
+    BW --> DT["direct_apps_tool_start()<br/>Watch&lt;DirectAppsToolStart&gt;"]
+    AT --> MC["MilestoneCapture::capture"]
+    DT --> MC
+    MC --> MS["MilestoneSourceId"]
+    MC --> MO["MilestoneObservation&lt;TurnCriticalPath&gt;"]
+    MO --> Obs["observer"]
+```
+
+**图表来源**  
+- [core/turn_timing/milestones.rs:1-279](file://codex-rs/core/src/turn_timing/milestones.rs#L1-L279)
+
+### 集成位置与引用点
+- 独立 crate：`codex-rs/turn-milestones`，`Cargo.toml` 依赖 `codex-protocol`，`BUILD.bazel` 声明为 `turn-milestones` / `codex_turn_milestones`；
+- 绑定层：`codex-rs/core/src/turn_timing/milestones.rs`，通过 `bind_milestone_watches` 把注册转入 `TurnTimingState`，并通过 `TrackSampledText` 辅助文本采样；
+- 引用位置：
+  - `core/src/turn_timing.rs` 中的 `TurnTimingState` 持有 `once_cell::sync::OnceLock<Box<milestones::BoundMilestoneWatches>>`；
+  - `core/src/tasks/mod.rs` 通过 `use crate::turn_milestones::TurnMilestoneWatches` 并将注册传入 `bind_milestone_watches`；
+  - `core/src/session/turn.rs` 在 turn 上下文中调用 `track_sampled_text(&cancellation_token)`；
+  - `core/tests/suite/turn_input_submission.rs` 使用 `AssistantText`、`MilestoneSourceId`、`MilestoneWatches`、`TurnMilestoneWatches` 完成端到端验证。
+
+**章节来源**  
+- [turn-milestones/lib.rs:1-173](file://codex-rs/turn-milestones/src/lib.rs#L1-L173)
+- [turn-milestones/Cargo.toml:1-17](file://codex-rs/turn-milestones/Cargo.toml#L1-L17)
+- [turn-milestones/BUILD.bazel:1-6](file://codex-rs/turn-milestones/BUILD.bazel#L1-L6)
+- [core/turn_timing/milestones.rs:1-279](file://codex-rs/core/src/turn_timing/milestones.rs#L1-L279)
+- [core/turn_timing.rs:90-105](file://codex-rs/core/src/turn_timing.rs#L90-L105)
+- [core/tasks/mod.rs:40-60](file://codex-rs/core/src/tasks/mod.rs#L40-L60)
+- [core/tasks/mod.rs:410-425](file://codex-rs/core/src/tasks/mod.rs#L410-L425)
+- [core/tests/suite/turn_input_submission.rs:16-20](file://codex-rs/core/tests/suite/turn_input_submission.rs#L16-L20)
+
+### 使用方式与最佳实践
+1. **注册**：在 turn 构建期通过 `TurnMilestoneWatches::new` 传入 `MilestoneWatches` 和 observer；
+2. **绑定**：由绑定层在 turn 开始时调用 `take()`，获得 `ActiveMilestoneWatches<TurnCriticalPath>`；
+3. **候选**：在发布助手文本或调度直启工具的路径中，调用 `assistant_text()` / `direct_apps_tool_start()` 取得 Watch，并用 `matches` 判定；
+4. **抢占**：通过 `try_claim()` 抢占；只有第一个成功的调用方能继续；
+5. **观测**：构造 `MilestoneObservation<TurnCriticalPath>`，其中 `source` 携带精确来源 ID，`cutoff` 表示候选被评估的时间点，`elapsed` 是从 turn 开始到此点的单调时钟差，`critical_path` 由上层报告层生成；
+6. **投递**：调用 `deliver(observation)`，再由 observer 把观测值转发到外部采集系统。
+
+实践中需要注意：
+- 预测函数应快速且无副作用；
+- 同一个 Watch 可以被并发评估，但必须由竞争获胜者负责投递；
+- 一旦 `deliver` 后再次访问对应 getter，会得到 `None`；
+- 观测者在 turn 生命周期之外继续持有 `MilestoneObservation` 也是安全的。
+
+**章节来源**  
+- [turn-milestones/lib.rs:84-173](file://codex-rs/turn-milestones/src/lib.rs#L84-L173)
+- [core/turn_timing/milestones.rs:37-279](file://codex-rs/core/src/turn_timing/milestones.rs#L37-L279)
+
 ## 依赖关系分析
 Agent 生命周期涉及的核心依赖包括：
 - `config::Config`：决定模型、权限、网络、沙箱、功能开关等；
@@ -507,8 +665,10 @@ Agent 生命周期涉及的核心依赖包括：
 - `registry`：Agent 注册、配额、路径解析；
 - `residency`：V2 驻留与淘汰；
 - `communication`：跨 Agent 消息与生命周期观测；
-- 新增依赖：
+- 新增/强化依赖：
   - `SubagentTurnStatus`：编码子代理首次/后续/恢复与结束状态；
+  - `codex_turn_milestones::{TurnMilestoneWatches, ActiveMilestoneWatches, Watch, MilestoneSourceId, MilestoneObservation, MilestoneWatches, AssistantTextCandidate}`：turn 级里程碑候选、抢占与观察；
+  - `TurnCriticalPath`：上层绑定的 critical path 泛型参数；
   - `RealtimeDelegation`：将实时转录与输入格式化为稳定、可审计的用户片段；
   - `RealtimeHistoryState`：维护语音帧、utterance、handoff 预留与历史确认；
   - `AttachedApproval`：连接权限准备、审查器准备与审核轮次执行。
@@ -522,6 +682,8 @@ graph TB
     Residency["V2Residency"] --> Control
     Comm["agent_communication"] --> Control
     Telemetry["SubagentTurnStatus"] --> Control
+    TM["codex_turn_milestones"] --> Timing["TurnTimingState"]
+    Timing --> Control
     RTDel["RealtimeDelegation"] --> Hist["RealtimeHistoryState"]
     Hist --> Control
     Review["AttachedApproval"] --> Control
@@ -530,6 +692,8 @@ graph TB
 **图表来源**  
 - [agent/control.rs:1-200](file://codex-rs/core/src/agent/control.rs#L1-L200)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
+- [turn-milestones/lib.rs:1-173](file://codex-rs/turn-milestones/src/lib.rs#L1-L173)
+- [core/turn_timing/milestones.rs:1-279](file://codex-rs/core/src/turn_timing/milestones.rs#L1-L279)
 - [context/realtime_delegation.rs:1-191](file://codex-rs/core/src/context/realtime_delegation.rs#L1-L191)
 - [realtime_history/handoff.rs:1-543](file://codex-rs/core/src/realtime_history/handoff.rs#L1-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
@@ -545,6 +709,10 @@ graph TB
 - 邮箱容量：邮箱支持 watch 与 take，避免丢失未读消息；
 - 资源隔离：权限与环境绑定在恢复与 fork 过程中严格校验，避免越权；
 - 遥测：派生成功时记录多种耗时指标；子代理回合遥测区分 initial/follow_up/resumed_thread 并限制每尝试一次最多一个结束事件；
+- 里程碑观测开销：
+  - predicate 在竞争阶段只承担快速布尔判定；
+  - 抢占只在第一个成功者处产生 `MilestoneObservation`，其余分支早期返回；
+  - 文本采样通过 `SampledTextScope` 抑制重复 item 并支持重试时重置，降低无效候选统计成本；
 - 实时转录：待 transcript 保留大小受 64 KiB 限制，委派输入字段上限为 4 KiB，避免长时间会话无限增长；
 - 附属审查：首次预评估可复用，第二次 sample 可回收暂定拒绝，减少不必要重试成本。
 
@@ -553,6 +721,8 @@ graph TB
 - [agent/control/residency.rs:200-350](file://codex-rs/core/src/agent/control/residency.rs#L200-L350)
 - [agent/control/spawn.rs:600-972](file://codex-rs/core/src/agent/control/spawn.rs#L600-L972)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
+- [turn-milestones/lib.rs:1-173](file://codex-rs/turn-milestones/src/lib.rs#L1-L173)
+- [core/turn_timing/milestones.rs:100-279](file://codex-rs/core/src/turn_timing/milestones.rs#L100-L279)
 - [context/realtime_delegation.rs:40-191](file://codex-rs/core/src/context/realtime_delegation.rs#L40-L191)
 - [realtime_history/handoff.rs:300-543](file://codex-rs/core/src/realtime_history/handoff.rs#L300-L543)
 
@@ -564,6 +734,11 @@ graph TB
 - 驻留淘汰失败：查看线程是否处于 Busy 状态、是否有未完成的 durable sleep 或待处理 trigger mail；
 - 关闭未完成：检查 teardown guard 是否记录失败，关注 phase 与 error_kind；
 - 子代理回合遥测缺失：确认 source 是 `SubAgent(ThreadSpawn{..})`，且 `InitialHistory` 不是纯恢复分支之外的无效组合；
+- 里程碑未被捕获：
+  - 确认 `TurnMilestoneWatches::take()` 在 turn 绑定之前被调用，且在 turn 结束后不会再取；
+  - 检查 `cutoff` 是否晚于 `last_transition_at` / `last_milestone_at`，或 turn 是否已经完成、已被取消；
+  - 确认 `response_id` 已通过 `set_response_id` / `fill_response_id` 记录，且 item_id 出现在 `items` 集合中；
+  - 注意 `try_claim()` 的独占语义：第二个匹配者会拿到 false，而不是 panic；
 - 实时转录重复或缺失：检查是否先 `consume_recorded_chunk()` 消费了已封缄帧；注意 V3 utterance 按位置而非文本匹配；
 - handoff 反复出现或丢失：检查是否先 `reserve_handoff()`，再 `bind_handoff_to_turn()`，最后在 `finish_handoff()` 确认；
 - 附属审查超时或被撤销：关注 `ReviewDeadline`、`CancellationToken`、`authorization.invalidation` 与最终裁决结果。
@@ -573,12 +748,16 @@ graph TB
 - [agent/control/residency.rs:200-350](file://codex-rs/core/src/agent/control/residency.rs#L200-L350)
 - [agent/control/runtime.rs:200-385](file://codex-rs/core/src/agent/control/runtime.rs#L200-L385)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
+- [turn-milestones/lib.rs:84-173](file://codex-rs/turn-milestones/src/lib.rs#L84-L173)
+- [core/turn_timing/milestones.rs:60-279](file://codex-rs/core/src/turn_timing/milestones.rs#L60-L279)
 - [realtime_history/handoff.rs:300-543](file://codex-rs/core/src/realtime_history/handoff.rs#L300-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
 
 ## 结论
-Agent 生命周期管理在 Codex Core 中通过清晰的接口契约、严格的父子关系与权限继承、以及 V2 驻留机制实现高内聚、可扩展的设计。本轮更新进一步增强了三处关键能力：
+Agent 生命周期管理在 Codex Core 中通过清晰的接口契约、严格的父子关系与权限继承、以及 V2 驻留机制实现高内聚、可扩展的设计。本轮更新进一步增强了四处关键能力：
 - `agent/turn_metrics.rs` 让原生 spawn 子线程的回合生命周期具备更细粒度的遥测语义；
+- `codex-turn-milestones` 提供了轻量、线程安全、与 turn 主路径解耦的里程碑候选匹配与一次性观测投递；
+- `core/src/turn_timing/milestones.rs` 把里程碑 API 绑定到 turn profile state，完成候选捕获、采样文本关联和 `MilestoneObservation<TurnCriticalPath>` 的临界路径报告；
 - `context/realtime_delegation.rs` 与 `realtime_history/handoff.rs` 将实时转录转化为可追溯、可截断、可确认的委托输入；
 - `guardian/attached_review.rs` 将附属审查器的准备、授权失效检测与最终裁决整合进 Agent 的执行路径。
 
@@ -593,7 +772,7 @@ Agent 的配置来源于 `config` 层，关键维度包括：
 - 功能开关：多 Agent V2、动态工具、Web Search 模式、浏览器使用要求等；
 - 其他：Hook 配置、Skills 配置、OTel 配置、TUI 渲染设置等。
 
-这些配置在 Agent 派生、恢复、fork、权限交叉、附属审查和实时会话场景中均被严格应用，以确保子 Agent 的行为符合安全策略与业务需求。
+这些配置在 Agent 派生、恢复、fork、权限交叉、附属审查、实时会话以及里程碑观测的 turn context 中均被严格应用，以确保子 Agent 的行为符合安全策略与业务需求。
 
 **章节来源**  
 - [config/lib.rs:1-252](file://codex-rs/config/src/lib.rs#L1-L252)

@@ -3,7 +3,6 @@
 <cite>
 **本文引用的文件**   
 - [hooks/lib.rs](file://codex-rs/hooks/src/lib.rs)
-- [hooks/events/common.rs](file://codex-rs/hooks/src/events/common.rs)
 - [hooks/events/model_request.rs](file://codex-rs/hooks/src/events/model_request.rs)
 - [hooks/events/pre_tool_use.rs](file://codex-rs/hooks/src/events/pre_tool_use.rs)
 - [hooks/events/permission_request.rs](file://codex-rs/hooks/src/events/permission_request.rs)
@@ -15,6 +14,11 @@
 - [hooks/environment.rs](file://codex-rs/hooks/src/environment.rs)
 - [hooks/context.rs](file://codex-rs/hooks/src/context.rs)
 - [hooks/output_spill.rs](file://codex-rs/hooks/src/output_spill.rs)
+- [mcp_runtime_refresh.rs](file://codex-rs/analytics/src/mcp_runtime_refresh.rs)
+- [analytics/lib.rs](file://codex-rs/analytics/src/lib.rs)
+- [session/mcp_refresh.rs](file://codex-rs/core/src/session/mcp_refresh.rs)
+- [guardian_context/subagent_reply.rs](file://codex-rs/guardian-context/src/subagent_reply.rs)
+- [guardian_context/audio_transcripts.rs](file://codex-rs/guardian-context/src/audio_transcripts.rs)
 </cite>
 
 ## 目录
@@ -27,16 +31,18 @@
 7. [性能与资源特性](#性能与资源特性)
 8. [Hook 配置、匹配与执行顺序](#hook-配置匹配与执行顺序)
 9. [环境变量注入与输出处理](#环境变量注入与输出处理)
-10. [Hook 开发指南](#hook-开发指南)
-11. [调试技巧](#调试技巧)
-12. [错误处理、状态持久化与回滚](#错误处理状态持久化与回滚)
-13. [故障排查](#故障排查)
-14. [结论](#结论)
+10. [宿主协作与转录证据](#宿主协作与转录证据)
+11. [MCP Runtime 刷新遥测事件](#mcp-runtime-刷新遥测事件)
+12. [Hook 开发指南](#hook-开发指南)
+13. [调试技巧](#调试技巧)
+14. [错误处理、状态持久化与回滚](#错误处理状态持久化与回滚)
+15. [故障排查](#故障排查)
+16. [结论](#结论)
 
 ## 引言
 Codex CLI 的 Hook 机制为 Codex 的执行生命周期提供可插拔扩展点。它允许在模型请求前后、工具调用前后、权限审批、会话启动和结束、子代理生命周期以及中断等关键位置插入自定义逻辑。Hook 既可以是外部命令，也可以是 MCP 工具；既可同步执行以改变控制流，也可异步执行用于观测或清理。
 
-该文档聚焦于 Hook 系统的设计原理、事件类型、匹配规则、执行模型、上下文传递、配置语法、环境变量、输出处理、开发指南、调试方法、性能优化、状态持久化和错误恢复策略。
+该文档聚焦于 Hook 系统的设计原理、事件类型、匹配规则、执行模型、上下文传递、配置语法、环境变量、输出处理、宿主侧额外证据注入、MCP runtime 刷新遥测、开发指南、调试方法、性能优化、状态持久化和错误恢复策略。
 
 ## 项目结构
 Hook 能力主要由 `codex-rs/hooks` 模块实现，并与其他子系统协作：
@@ -47,6 +53,8 @@ Hook 能力主要由 `codex-rs/hooks` 模块实现，并与其他子系统协作
 - `output_spill`：对超出预算的 Hook 输出进行落盘与截断。
 - `context`：暴露给模型的 Hook 附加上下文。
 - `registry`、`declarations`、`config_rules`、`mcp`、`types`：注册表、声明、配置规则、MCP 封装和通用类型。
+
+同时，Hook 机制产出 HookRunFact（经 `facts::HookRunFact`），并在托管环境中把 Hook 结果上传到应用服务器；Guardian 上下文层向被审查 Agent 追加两条独立证据流：加密子代理回复包装和音频转写；Analytics 层则记录 MCP runtime 刷新遥测。
 
 ```mermaid
 graph TB
@@ -60,19 +68,22 @@ graph TB
     Events --> OutputSpill["输出溢出处理"]
     Events --> Context["HookContext"]
     Engine --> Environment["EnvironmentHookSource/Executor"]
+    Guardian["Guardian 上下文"] --> SubAgentReply["subagent_reply<br/>FunctionCallOutput(guardian)"]
+    Guardian --> AudioTranscript["audio_transcripts<br/>ConversationTranscriptEntry"]
+    Analytics["Analytics 层"] --> RefreshEvent["McpRuntimeRefreshEvent"]
+    Hooks --> Facts["HookRunFact / HookCompletedEvent"]
 ```
 
 **图示来源**
 - [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [hooks/engine/matcher.rs:1-49](file://codex-rs/hooks/src/engine/matcher.rs#L1-L49)
-- [hooks/events/common.rs:1-200](file://codex-rs/hooks/src/events/common.rs#L1-L200)
 - [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
 - [hooks/environment.rs:1-35](file://codex-rs/hooks/src/environment.rs#L1-L35)
 - [hooks/context.rs:1-18](file://codex-rs/hooks/src/context.rs#L1-L18)
-
-**章节来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
+- [analytics/lib.rs:89-89](file://codex-rs/analytics/src/lib.rs#L89-L89)
+- [guardian_context/subagent_reply.rs:1-77](file://codex-rs/guardian-context/src/subagent_reply.rs#L1-L77)
+- [guardian_context/audio_transcripts.rs:1-48](file://codex-rs/guardian-context/src/audio_transcripts.rs#L1-L48)
 
 ## 核心组件
 - **Hook 事件集合**：包括 `PreModelRequest`、`PostModelRequest`、`PreToolUse`、`PermissionRequest`、`PostToolUse`、`PreCompact`、`PostCompact`、`SessionStart`、`SessionEnd`、`UserPromptSubmit`、`SubagentStart`、`SubagentStop`、`Stop`、`Interrupt`。其中部分事件支持 matcher 字段参与匹配。
@@ -81,13 +92,13 @@ graph TB
 - **匹配器**：支持三种模式：全匹配、精确多值匹配和正则表达式匹配。
 - **事件处理器**：每个事件定义自己的请求结构体、输出结构和解析函数，统一通过 `dispatcher` 执行。
 - **环境与输出**：环境绑定来源和 CWD；输出溢出处理将大文本写入临时目录并提供预览。
+- **HookRunFact**：每次 Hook 运行会生成结构化事实，供上层记录与上报。
+- **Guardian 上下文新增证据**：加密子代理回复和音频转录作为独立证据注入被审查 Agent。
+- **MCP runtime 刷新遥测**：由 `McpRuntimeRefreshEvent` 描述成功刷新后的原因标签与时间戳。
 
 **章节来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 - [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
-- [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
-- [hooks/engine/matcher.rs:1-49](file://codex-rs/hooks/src/engine/matcher.rs#L1-L49)
-- [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
 
 ## 架构总览
 Hook 系统采用“事件驱动 + 处理器链”架构。核心流程如下：
@@ -98,6 +109,7 @@ Hook 系统采用“事件驱动 + 处理器链”架构。核心流程如下：
 5. 每个 handler 的输出被解析为结构化结果和转录日志。
 6. 控制型事件聚合多个 handler 的结果，决定继续、阻止、停止或决策。
 7. 非控制型事件仅记录运行摘要和诊断信息。
+8. HookRunFact 被构造并上报，HookCompletedEvent 用于状态持久化。
 
 ```mermaid
 sequenceDiagram
@@ -107,6 +119,7 @@ sequenceDiagram
     participant Exec as "执行处理器"
     participant Handler as "用户或 MCP 处理器"
     participant Spill as "输出溢出处理"
+    participant Facts as "HookRunFact"
 
     Caller->>Engine: 触发 Hook 事件
     Engine->>Select: select_handlers(事件名, 匹配输入)
@@ -119,6 +132,7 @@ sequenceDiagram
     end
     Exec-->>Engine: 汇总运行摘要和控制结果
     Engine->>Spill: 必要时溢出大输出
+    Engine->>Facts: 构造并上报 HookRunFact
     Spill-->>Engine: 截断预览或完整路径
     Engine-->>Caller: 返回 Hook 结果
 ```
@@ -127,6 +141,7 @@ sequenceDiagram
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [hooks/events/pre_tool_use.rs:1-200](file://codex-rs/hooks/src/events/pre_tool_use.rs#L1-L200)
 - [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 
 ## 详细组件分析
 
@@ -184,7 +199,7 @@ classDiagram
 - [hooks/events/permission_request.rs:1-200](file://codex-rs/hooks/src/events/permission_request.rs#L1-L200)
 - [hooks/events/session_start.rs:1-200](file://codex-rs/hooks/src/events/session_start.rs#L1-L200)
 - [hooks/events/session_end.rs:1-139](file://codex-rs/hooks/src/events/session_end.rs#L1-L139)
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 
 #### PreModelRequest 与 PostModelRequest
 这两个事件是只读观察者：
@@ -273,7 +288,6 @@ flowchart TD
 
 **章节来源**
 - [hooks/engine/matcher.rs:1-49](file://codex-rs/hooks/src/engine/matcher.rs#L1-L49)
-- [hooks/events/common.rs:1-200](file://codex-rs/hooks/src/events/common.rs#L1-L200)
 
 ### 上下文与附加上下文
 - `HookContext` 是模型可见的 Hook 上下文，包含文本和元数据。
@@ -282,7 +296,6 @@ flowchart TD
 - 附加上下文受 token 预算限制，超限时落入临时目录并通过预览提示恢复路径。
 
 **章节来源**
-- [hooks/events/common.rs:1-200](file://codex-rs/hooks/src/events/common.rs#L1-L200)
 - [hooks/context.rs:1-18](file://codex-rs/hooks/src/context.rs#L1-L18)
 - [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
 
@@ -297,8 +310,7 @@ Hook 系统内部依赖清晰：
 
 ```mermaid
 graph LR
-    Lib["hooks/lib.rs"] --> EventsCommon["events/common.rs"]
-    Lib --> EventsModel["events/model_request.rs"]
+    Lib["hooks/lib.rs"] --> EventsModel["events/model_request.rs"]
     Lib --> EventsPreTool["events/pre_tool_use.rs"]
     Lib --> EventsPerm["events/permission_request.rs"]
     Lib --> EventsStart["events/session_start.rs"]
@@ -312,11 +324,7 @@ graph LR
 ```
 
 **图示来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
-- [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
-
-**章节来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 - [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
 
 ## 性能与资源特性
@@ -332,8 +340,6 @@ graph LR
 - 避免在 Hook 中输出过大文本，或使用附加上下文预算控制大小。
 - 使用精确 matcher 减少无关处理器被匹配。
 
-[本节为通用性能建议，不直接分析具体文件]
-
 ## Hook 配置、匹配与执行顺序
 
 ### 事件分类与匹配规则
@@ -347,8 +353,7 @@ graph LR
 - 其他事件：不提供匹配输入。
 
 **章节来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
-- [hooks/events/common.rs:1-200](file://codex-rs/hooks/src/events/common.rs#L1-L200)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 
 ### 执行顺序
@@ -375,10 +380,6 @@ flowchart TD
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
 
-**章节来源**
-- [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
-- [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
-
 ## 环境变量注入与输出处理
 
 ### 环境变量与 CWD
@@ -400,6 +401,97 @@ flowchart TD
 - [hooks/events/model_request.rs:1-168](file://codex-rs/hooks/src/events/model_request.rs#L1-L168)
 - [hooks/events/session_end.rs:1-139](file://codex-rs/hooks/src/events/session_end.rs#L1-L139)
 - [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
+
+## 宿主协作与转录证据
+
+Guardian 上下文层向被审查 Agent 的历史追加两类新的注入证据。这两类证据均不属于 Hook 输出，而是在托管会话上下文的 ConversationTranscript 组装阶段被注入。
+
+### 加密子代理回复包装
+`subagent_reply.rs` 负责把服务端 delivered 的加密子 Agent 回复包装为 `FunctionCallOutput`，使其出现在 guardian namespace 下、名为 `subagent_reply` 的工具输出项中：
+- `is_encrypted_subagent_reply` 判定条件为：作者以接收者为前缀并以 `/` 开始、首个内容为 InputText、消息中至少存在一处 EncryptedContent，且两者均可解析为 `AgentPath`。
+- `subagent_reply_output` 接受一条 `ResponseItem::AgentMessage`，逐项转换：第一项 InputText 会被改写为 `[assistant:{author} → {recipient}]` 前缀拼接形式，EncryptedContent 保持原样透传。
+- 输出的 `ResponseItem::FunctionCallOutput` 具有 `namespace = Some("guardian")`、`name = Some("subagent_reply")`、`call_id = None`，ID 会从 `amsg_` 前缀剥离并改写为 `fco` 后缀。
+- 该转换不会修改被审查 Agent 的原始历史，只是提供一份可供审核者查看的证据副本。
+
+### 音频转录证据
+`audio_transcripts.rs` 暴露 `AudioTranscript` 枚举并转换为普通的对话证据项：
+- `AudioTranscript::UserInput { turn_id, text }` 对应用户在某回合提交的录音；
+- `AudioTranscript::ToolOutput { call_id, text }` 对应工具调用的语音输出，仅在 `options.include_tool_outputs` 为真时被采集。
+- `collect_audio_transcript` 会把文本映射为 `ConversationTranscriptEntry`，kind 为 `UserAudioTranscript` 或 `ToolAudioTranscript`，`original_bytes` 记录原文长度，`retained_source` 留空以保证其区别于原始用户消息。
+- 若转录文本空白则返回 `None`，空转录不会进入对话列表。
+- 注释指出，转录内容与消息共用增量选择和预算，因此属于同等证据权重的上下文片段。
+
+```mermaid
+flowchart TD
+    A["Delivered 子代理回复"] --> B{"is_encrypted_subagent_reply? "}
+    B -->|是| C["subagent_reply_output"]
+    B -->|否| E["不作任何转换"]
+    C --> F["FunctionCallOutput<br/>namespace=guardian<br/>name=subagent_reply<br/>call_id=None"]
+    F --> G["被审查 Agent 历史记录不变"]
+    H["AudioTranscript"] --> I["collect_audio_transcript"]
+    I --> J{"文本空白?"}
+    J -->|是| K["丢弃"]
+    J -->|否| L["ConversationTranscriptEntry<br/>Kind=UserAudioTranscript | ToolAudioTranscript"]
+    L --> M["与消息共用预算和增量选择"]
+```
+
+**图示来源**
+- [guardian_context/subagent_reply.rs:1-77](file://codex-rs/guardian-context/src/subagent_reply.rs#L1-L77)
+- [guardian_context/audio_transcripts.rs:1-48](file://codex-rs/guardian-context/src/audio_transcripts.rs#L1-L48)
+
+**章节来源**
+- [guardian_context/subagent_reply.rs:1-77](file://codex-rs/guardian-context/src/subagent_reply.rs#L1-L77)
+- [guardian_context/audio_transcripts.rs:1-48](file://codex-rs/guardian-context/src/audio_transcripts.rs#L1-L48)
+
+## MCP Runtime 刷新遥测事件
+
+当 MCP runtime 成功刷新并被发布时，Hook 系统所在的托管会话可以通过 `McpRuntimeRefreshEvent` 产出遥测事件。
+
+### 数据结构
+`McpRuntimeRefreshEvent` 是客户端可见的核心结构，包含：
+- `thread_id`：产生刷新的线程 ID；
+- `reasons`：刷新原因的标签列表，来源于多个安装插件元数据变更所折叠出的原因；
+- `occurred_at_ms`：发生时间的 Unix 毫秒时间戳。
+
+内部的 `McpRuntimeRefreshEventRequest` 和 `McpRuntimeRefreshEventParams` 是 JSON-RPC 序列化视图，额外携带 `event_type` 以及以下参数：
+- `thread_id`、`session_id`、`app_server_client`、`runtime`；
+- `reasons`：按 `McpRefreshReason::telemetry_label` 去重折叠后的原因标签集合；
+- `occurred_at_ms`；
+- `thread_source`、`subagent_source`、`parent_thread_id`：来源上下文，均为可空字段。
+
+关键点：**不附带配置内容和插件缓存指纹**。
+
+### 触发条件与折叠语义
+事件在 mcp_refresh_reason_telemetry 开关开启后、刷新成功并发布时才产出。多个安装插件元数据变更可能映射到同一个导出原因，因此 `reasons` 是通过 `IndexSet` 聚合的去重结果，而不是原始变更列表。
+
+刷新过程由 `McpRefreshInvalidationGuard` 管理：
+- `mark_published()` 标记本次刷新已被发布；
+- `analytics_event(thread_id)` 从 `reasons` 提取 telemetry 标签，生成 `McpRuntimeRefreshEvent`；
+- 如果 Guard 未被显式标记发布而提前 drop，会将收集的 reasons 追加到 pending 队列并插入 `PreviousRefreshUnpublished` 原因标签。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Gathering
+    Gathering --> Published : mark_published()
+    Gathering --> Unpublished : drop()
+    Published --> Emitted : analytics_event()
+    Unpublished --> Pending : append(pending.reasons)\n+ PreviousRefreshUnpublished
+```
+
+**图示来源**
+- [session/mcp_refresh.rs:130-170](file://codex-rs/core/src/session/mcp_refresh.rs#L130-L170)
+
+### 事件链路
+- `core/session/mcp_refresh.rs` 构造 `McpRuntimeRefreshEvent`；
+- `analytics/facts.rs` 提供 `McpRuntimeRefresh(Box<McpRuntimeRefreshEvent>)` 事实分支；
+- `analytics/reducer.rs` 负责将其归并为 `McpRuntimeRefreshEventRequest`；
+- `analytics/events.rs` 定义 `McpRuntimeRefresh(Box<McpRuntimeRefreshEventRequest>)` 传输事件；
+- `analytics/lib.rs` 从 `mcp_runtime_refresh` 模块重新导出 `McpRuntimeRefreshEvent`。
+
+**章节来源**
+- [mcp_runtime_refresh.rs:1-32](file://codex-rs/analytics/src/mcp_runtime_refresh.rs#L1-L32)
+- [analytics/lib.rs:89-89](file://codex-rs/analytics/src/lib.rs#L89-L89)
+- [session/mcp_refresh.rs:130-170](file://codex-rs/core/src/session/mcp_refresh.rs#L130-L170)
 
 ## Hook 开发指南
 
@@ -470,13 +562,6 @@ flowchart TD
 参考实现路径：
 - [hooks/events/model_request.rs:1-168](file://codex-rs/hooks/src/events/model_request.rs#L1-L168)
 
-**章节来源**
-- [hooks/events/pre_tool_use.rs:1-200](file://codex-rs/hooks/src/events/pre_tool_use.rs#L1-L200)
-- [hooks/events/permission_request.rs:1-200](file://codex-rs/hooks/src/events/permission_request.rs#L1-L200)
-- [hooks/events/session_start.rs:1-200](file://codex-rs/hooks/src/events/session_start.rs#L1-L200)
-- [hooks/events/session_end.rs:1-139](file://codex-rs/hooks/src/events/session_end.rs#L1-L139)
-- [hooks/events/model_request.rs:1-168](file://codex-rs/hooks/src/events/model_request.rs#L1-L168)
-
 ## 调试技巧
 - 使用 preview 接口查看即将运行的 Hook 和预期匹配结果。
 - 检查 stdout 和 stderr：stdout 多为诊断，stderr 更容易被识别为错误。
@@ -484,10 +569,16 @@ flowchart TD
 - 使用 matcher 预览功能验证工具名和别名匹配是否正确。
 - 对于大输出，查看临时目录中的 hook_outputs 文件，确认是否被溢出。
 - 对 `SessionEnd` 增加日志，确认是否在关闭阶段被触发且未阻塞。
+- 对 Guardian 上下文，确认加密子代理回复是否被正确包装为 `guardian` namespace 下的 `subagent_reply` 输出。
+- 对音频转录，确认 `include_tool_outputs` 配置是否影响 `ToolOutput` 类别的采集。
+- 对 MCP runtime 刷新，确认 `mcp_refresh_reason_telemetry` 开关、刷新发布标记和 `reasons` 是否为去重结果。
 
 **章节来源**
 - [hooks/engine/mod.rs:201-571](file://codex-rs/hooks/src/engine/mod.rs#L201-L571)
 - [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
+- [guardian_context/subagent_reply.rs:1-77](file://codex-rs/guardian-context/src/subagent_reply.rs#L1-L77)
+- [guardian_context/audio_transcripts.rs:1-48](file://codex-rs/guardian-context/src/audio_transcripts.rs#L1-L48)
+- [session/mcp_refresh.rs:130-170](file://codex-rs/core/src/session/mcp_refresh.rs#L130-L170)
 
 ## 错误处理、状态持久化与回滚
 
@@ -496,11 +587,17 @@ flowchart TD
 - 进程失败：error 存在或非零退出码时标记为 Failed。
 - 缺少退出码：进程异常终止时会记录错误。
 - 异步 Hook 失败：executor-scoped 处理器失败会记录警告，但不影响主流程。
+- 加密子代理回复非目标形态时，`subagent_reply_output` 返回 `None`，不做任何副作用。
+- 音频转录为空文本时，`collect_audio_transcript` 返回 `None`，不会创建空证据项。
+- 未发布的刷新 Guard 被提前 drop 时，会以 `PreviousRefreshUnpublished` 原因补入 pending 队列。
 
 **章节来源**
 - [hooks/events/model_request.rs:1-168](file://codex-rs/hooks/src/events/model_request.rs#L1-L168)
 - [hooks/events/session_end.rs:1-139](file://codex-rs/hooks/src/events/session_end.rs#L1-L139)
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
+- [guardian_context/subagent_reply.rs:1-77](file://codex-rs/guardian-context/src/subagent_reply.rs#L1-L77)
+- [guardian_context/audio_transcripts.rs:1-48](file://codex-rs/guardian-context/src/audio_transcripts.rs#L1-L48)
+- [session/mcp_refresh.rs:130-170](file://codex-rs/core/src/session/mcp_refresh.rs#L130-L170)
 
 ### 状态持久化
 - 每个 Hook 运行生成 `HookCompletedEvent`，包含 run summary 和输出条目。
@@ -517,11 +614,11 @@ flowchart TD
 ```
 
 **图示来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 
 **章节来源**
-- [hooks/lib.rs:1-139](file://codex-rs/hooks/src/lib.rs#L1-L139)
+- [hooks/lib.rs:1-143](file://codex-rs/hooks/src/lib.rs#L1-L143)
 
 ### 回滚机制
 Hook 系统没有全局事务式回滚：
@@ -534,6 +631,7 @@ Hook 系统没有全局事务式回滚：
 - 在 `PreToolUse` 中尽早校验和阻止危险操作。
 - 在 `PermissionRequest` 中显式 deny 高风险操作。
 - 在 `SessionEnd` 中做幂等清理，避免重复清理导致错误。
+- 在被审查 Agent 的 Guardian 上下文中，加密子代理回复包装和音频转录均为只读副作用，不会影响原有消息历史。
 
 **章节来源**
 - [hooks/events/pre_tool_use.rs:1-200](file://codex-rs/hooks/src/events/pre_tool_use.rs#L1-L200)
@@ -548,6 +646,9 @@ Hook 系统没有全局事务式回滚：
 - Hook 输出未进入模型上下文：检查附加上下文是否超过 token 预算，或被溢出处理。
 - 会话关闭卡住：检查 `SessionEnd` 是否耗时过长或阻塞。
 - 权限审批未按预期 allow/deny：检查是否有多个处理器返回决策，deny 会覆盖 allow。
+- 加密子代理回复未出现在审核上下文：确认 author/recipient 前缀、EncryptedContent 及 AgentPath 有效性。
+- 音频转录未生效：检查 `include_tool_outputs` 配置、转写字段是否为空。
+- MCP runtime 刷新遥测缺失：检查 mcp_refresh_reason_telemetry 开关、刷新是否成功发布，以及 Go/Reasons 去重是否符合预期。
 
 ### 排查步骤
 1. 使用 preview 查看匹配处理器。
@@ -556,12 +657,19 @@ Hook 系统没有全局事务式回滚：
 4. 检查临时目录中的 hook_outputs。
 5. 对 `SessionEnd` 和 `PermissionRequest` 增加日志。
 6. 对 `PreToolUse` 打印 tool_name、tool_input、tool_use_id。
+7. 检查 Guardian 上下文拼装过程中 `subagent_reply_output` 与 `collect_audio_transcript` 是否返回了预期结果。
+8. 检查 `McpRefreshInvalidationGuard` 是否被标记发布，从而决定 `reasons` 是否被发送。
 
 **章节来源**
 - [hooks/engine/dispatcher.rs:1-200](file://codex-rs/hooks/src/engine/dispatcher.rs#L1-L200)
 - [hooks/output_spill.rs:1-135](file://codex-rs/hooks/src/output_spill.rs#L1-L135)
 - [hooks/events/permission_request.rs:1-200](file://codex-rs/hooks/src/events/permission_request.rs#L1-L200)
 - [hooks/events/session_end.rs:1-139](file://codex-rs/hooks/src/events/session_end.rs#L1-L139)
+- [guardian_context/subagent_reply.rs:1-77](file://codex-rs/guardian-context/src/subagent_reply.rs#L1-L77)
+- [guardian_context/audio_transcripts.rs:1-48](file://codex-rs/guardian-context/src/audio_transcripts.rs#L1-L48)
+- [session/mcp_refresh.rs:130-170](file://codex-rs/core/src/session/mcp_refresh.rs#L130-L170)
 
 ## 结论
-Codex CLI 的 Hook 机制通过清晰的事件分层、灵活的匹配规则和可控的执行模型，提供了强大的扩展能力。开发者可以借助 `PreToolUse`、`PermissionRequest`、`SessionStart`、`SessionEnd` 等事件实现拦截、决策、初始化和清理。理解调度顺序、匹配规则、上下文传递、输出溢出和错误处理，是编写健壮 Hook 的关键。在实际项目中，建议优先使用精确 matcher、合理设置超时、控制输出体积，并将副作用最小化，以保证 Hook 的稳定性和可观测性。
+Codex CLI 的 Hook 机制通过清晰的事件分层、灵活的匹配规则和可控的执行模型，提供了强大的扩展能力。开发者可以借助 `PreToolUse`、`PermissionRequest`、`SessionStart`、`SessionEnd` 等事件实现拦截、决策、初始化和清理。理解调度顺序、匹配规则、上下文传递、输出溢出和错误处理，是编写健壮 Hook 的关键。
+
+在实际项目中，还应关注三类新增强制力之外的上下文证据流：Guardian 层的加密子代理回复包装与音频转录证据，以及 MCP runtime 刷新时的去因遥测事件。这些内容不改变被审查 Agent 的历史，也不会泄漏配置或缓存指纹，而是作为审计与可观测性维度嵌入 Hook 体系。建议优先使用精确 matcher、合理设置超时、控制输出体积，并将副作用最小化，以保证 Hook 的稳定性和可观测性。

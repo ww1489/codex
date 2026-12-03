@@ -13,6 +13,9 @@
 - [codex-rs/exec/src/event_processor_with_jsonl_output.rs](file://codex-rs/exec/src/event_processor_with_jsonl_output.rs)
 - [codex-rs/exec/src/exec_events.rs](file://codex-rs/exec/src/exec_events.rs)
 - [codex-rs/exec/src/remote.rs](file://codex-rs/exec/src/remote.rs)
+- [codex-rs/environment-id/src/lib.rs](file://codex-rs/environment-id/src/lib.rs)
+- [codex-rs/core/src/environment_selection.rs](file://codex-rs/core/src/environment_selection.rs)
+- [codex-rs/apply-patch/src/lib.rs](file://codex-rs/apply-patch/src/lib.rs)
 </cite>
 
 ## 目录
@@ -22,10 +25,11 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能考虑](#性能考虑)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+6. [多环境 turn 目标约束](#多环境-turn-目标约束)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能考虑](#性能考虑)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
 
 ## 简介
 
@@ -51,7 +55,8 @@
 | `codex-rs/utils/cli` | 共享 CLI 选项，包括模型、沙箱、工作目录、工作树等跨命令复用参数。 |
 | `codex-rs/app-server-client` | 本地进程内应用服务器客户端与远端 WebSocket 客户端的统一抽象。 |
 | `codex-rs/app-server-protocol` | 线程、轮次、工具调用、沙箱、使用量等协议类型。 |
-| `codex-rs/core` | 配置加载、会话状态、Git 仓库、权限策略等核心能力。 |
+| `codex-rs/core` | 配置加载、会话状态、Git 仓库、权限策略等核心能力，也包含 turn 执行环境的选择与校验。 |
+| `codex-rs/environment-id` | 新 crate，用于表达已注册执行器 ID 与其在 session 中的模型侧别名这一成对类型。 |
 | `codex-rs/protocol` | 协议数据结构、线程、轮次、使用量等公共类型。 |
 
 ```mermaid
@@ -65,6 +70,9 @@ graph TB
     ExecLib --> JsonOutput["JSONL 事件处理器"]
     ExecLib --> ProtocolEvents["协议事件模型<br/>exec_events.rs"]
     ExecLib --> AppServerClient["应用服务器客户端"]
+    ExecLib --> EnvSelection["执行环境选择<br/>core/src/environment_selection.rs"]
+    EnvSelection --> EnvIdPair["环境 ID 配对类型<br/>environment-id/src/lib.rs"]
+    EnvSelection --> ApplyPatch["补丁工具签名<br/>apply-patch/src/lib.rs"]
     AppServerClient --> AppServerProtocol["应用服务器协议"]
     RemoteExec --> AppServerClient
 ```
@@ -74,6 +82,8 @@ graph TB
 - [codex-rs/exec/src/lib.rs:1-90](file://codex-rs/exec/src/lib.rs#L1-L90)
 - [codex-rs/exec/src/remote.rs:1-148](file://codex-rs/exec/src/remote.rs#L1-L148)
 - [codex-rs/cli/src/main.rs:72-120](file://codex-rs/cli/src/main.rs#L72-L120)
+- [codex-rs/core/src/environment_selection.rs:1-60](file://codex-rs/core/src/environment_selection.rs#L1-L60)
+- [codex-rs/environment-id/src/lib.rs:1-37](file://codex-rs/environment-id/src/lib.rs#L1-L37)
 
 **章节来源**
 - [codex-rs/exec/Cargo.toml:1-86](file://codex-rs/exec/Cargo.toml#L1-L86)
@@ -100,8 +110,8 @@ graph TB
 `codex exec` 的命令语法定义为：
 
 ```
-codex exec [选项] [提示词]
-codex exec [选项] <子命令> [参数]
+codex exec [OPTIONS] [PROMPT]
+codex exec [OPTIONS] <COMMAND> [ARGS]
 ```
 
 可用子命令包括：
@@ -228,7 +238,7 @@ flowchart TD
 | 会话生命周期 | `--ephemeral`、`--thread-source` | 会话持久化与来源分类应作用于服务端线程。 |
 | 实验访问 | `--cyber-access-program` | 访问程序控制属于服务端或模型侧能力。 |
 | 输出格式约束 | `--output-schema` | 远端模式下不应由 exec 客户端再次强加 output schema。 |
-| 配置覆盖 | `config_overrides.raw_overrides.is_empty()` | 避免本地 CLI 注入与应用服务器实际配置冲突。 |
+| 配置覆盖 | config_overrides.raw_overrides.is_empty() | 避免本地 CLI 注入与应用服务器实际配置冲突。 |
 | 图片和模型 | `--image*`、`--model`、`--oss`、`--oss_provider`、`--profile` | 媒体输入和模型选择应在服务端上下文决定。 |
 | 沙箱与工作区 | `--sandbox`、`--cd`、`--worktree`、`--add-dir`、自动审核标志 | 沙箱、目录和工作区边界属于服务端的执行环境。 |
 
@@ -540,6 +550,106 @@ exec 的错误处理分为两类：
 - [codex-rs/exec/src/event_processor.rs:1-47](file://codex-rs/exec/src/event_processor.rs#L1-L47)
 - [codex-rs/exec/src/remote.rs:8-148](file://codex-rs/exec/src/remote.rs#L8-L148)
 
+## 多环境 turn 目标约束
+
+Codex 的 turn 可以在单个线程中同时选择多个执行环境。当存在多个目标环境时，工具调用不能隐式落到某个执行器上，否则会在工作区尚未就绪的执行器上产生不可预期的文件修改或命令执行。为此，本组变更新增了专用的类型来源，并为 exec 相关的 executor 工具补充显式 target 规则。
+
+### 新 crate 作为环境 ID 成对类型的来源
+
+`codex-rs/environment-id` crate 定义了执行器路由 ID 与 session 中模型侧别名的配对类型：
+
+| 符号 | 作用 |
+|---|---|
+| `RegisteredEnvironmentId` | 已在 `EnvironmentManager` 中注册的执行器标识。 |
+| `ModelEnvironmentId` | 在该 session 中分配给某一执行器的模型侧别名。 |
+| `EnvironmentIdPair{registered, model}` | 在一次 turn 内绑定两者的成对结构。 |
+
+该结构实现了 `ModelIdKind`，固定 `PREFIX` 与键、别名两种类型，并通过 `from_parts` 从注册 ID 与模型别名构造实例。crate 还通过 `pub use` 重导出 `RegisteredEnvironmentId` 与 `ModelEnvironmentId`，使 `codex-core` 可以直接使用。
+
+**章节来源**
+- [codex-rs/environment-id/src/lib.rs:1-37](file://codex-rs/environment-id/src/lib.rs#L1-L37)
+
+### 每执行器 ID 分配会话级别名
+
+`TurnEnvironmentSnapshot` 提供了 `environment_ids(mapping)` 方法。它按 `registered_ids()` 确定的顺序遍历每个已注册执行器 ID，通过 `SessionModelIdMapping::get_or_assign` 分配并缓存 session 内的模型别名，最终返回按捕获选择顺序排列的 `EnvironmentIdPair` 列表。该方法还负责在分配失败时包装为 `Fatal` 错误，从而避免把未分配 ID 泄漏给下游工具。
+
+这保证了 `apply_patch`、`exec_command` 等 executor 工具拿到的是“注册 ID → 本 session 别名”的稳定映射，而别名会在同一 session 中被缓存并重复使用。
+
+**章节来源**
+- [codex-rs/core/src/environment_selection.rs:1335-1360](file://codex-rs/core/src/environment_selection.rs#L1335-L1360)
+
+### 未选择目标时使用唯一环境作为默认目标
+
+`TurnEnvironmentSnapshot::resolve_env(target: Option<&str>)` 的行为决定了缺省目标回退：
+
+| 输入 | 已选环境数量 | 行为 |
+|---|---|---|
+| `Some(id)` | 任意 | 查找匹配执行器 ID；找不到时返回 `NotSelected(id)`。 |
+| `None` | 0 | 返回 `NoSelection`。 |
+| `None` | 1 | 使用该唯一环境作为默认目标。 |
+| `None` | 多于 1 | 返回 `TargetRequired`。 |
+
+这意味着：当只有一个执行器被选定，executor 工具仍可省略 `target`（例如 `environment_id`）参数，系统将唯一选定的执行器作为默认目标；但当选定了多个环境时，工具调用必须显式提供 `environment_id`，否则返回错误，提示目标为必填。
+
+```mermaid
+flowchart TD
+    Resolve["resolve_env(target)"] --> HasTarget{"是否提供 target"}
+    HasTarget -->|是| FindMatch{"是否在 selections 中找到 id"}
+    FindMatch -->|否| NotSelected["返回 NotSelected(id)"]
+    FindMatch -->|是| ReadyCheck{"环境是否已就绪"}
+    ReadyCheck -->|否| Unavailable["返回 Unavailable"]
+    ReadyCheck -->|是| Ok(["返回 TurnEnvironment"])
+    HasTarget -->|否| Count{"selected environments 数量"}
+    Count -->|0| NoSelection["返回 NoSelection"]
+    Count -->|1| Only["使用该唯一环境"]
+    Count -->|大于 1| TargetRequired["返回 TargetRequired"]
+```
+
+**图表来源**
+- [codex-rs/core/src/environment_selection.rs:1451-1468](file://codex-rs/core/src/environment_selection.rs#L1451-L1468)
+
+### apply_patch 等工具签名与头部中的 environment_id
+
+在本组变更中，executor 工具在多环境场景下的 target 参数解析迁移至统一的 execution environment selection 校验逻辑。补丁工具的调用数据结构相应扩展：
+
+- `ApplyPatchArgs` 新增 `environment_id: Option<String>` 字段，表示该补丁应用的显式目标执行器。
+- 补丁头部的 `Environment ID: <id>` 行仍然保留，便于人工审阅和历史追踪。
+- 补丁实际文件落盘接口 `apply_patch` 与 `apply_patch_with_options` 保持原有签名不变，由上层在解析 tool call 后决定是否需要显式 target。
+- `MaybeParseApplyPatch` 及其 `verified` 版本继续在解析阶段判定是否命中 `apply_patch` 调用，并把解析出的 `ApplyPatchArgs` 传递给上层进行 target 校验。
+
+因此，单环境场景下补丁仍能像过去一样工作；多环境场景中，上层必须通过 `environment_id` 指明目标，否则会触发 `TargetRequired` 校验错误。
+
+**章节来源**
+- [codex-rs/apply-patch/src/lib.rs:120-160](file://codex-rs/apply-patch/src/lib.rs#L120-L160)
+- [codex-rs/apply-patch/src/lib.rs:317-345](file://codex-rs/apply-patch/src/lib.rs#L317-L345)
+- [codex-rs/core/src/environment_selection.rs:1451-1468](file://codex-rs/core/src/environment_selection.rs#L1451-L1468)
+
+### 对 exec 命令行与自动化流程的影响
+
+`codex exec` 本身不直接暴露 `environment_id` 参数，但工具调用是由 exec 所驱动的 turn 生命周期触发的。新增的目标约束直接影响自动化调用的稳健性：
+
+1. **单执行器执行器**  
+   如果 turn 最终只选定了一个执行器，`apply_patch`、`exec_command` 等工具可省略 `environment_id`，系统会回退为该唯一执行器。
+
+2. **多执行器 turn**  
+   一旦选定多个执行器，工具调用必须携带显式 `environment_id`；否则解析层会返回 `TargetRequired`，使调用失败而非悄悄落到错误工作区。
+
+3. **目标不存在**  
+   如果指定了 `environment_id` 但该 ID 不在本次 turn 的 selections 中，会返回 `NotSelected(id)`。
+
+4. **目标未就绪**  
+   如果目标执行器仍在启动或初始化失败，会返回 `Unavailable(environment_id)`；权限计算仍会将未完成环境纳入评估，避免发现过程替换掉预留 ID。
+
+对于 CI/CD 和批处理脚本，这条规则的实践意义是：**不要把“环境自动落到唯一目标”当作长期契约**。在多执行器场景下始终显式写出 `environment_id`，可以避免未来添加 remote executor、posix/windows 变体等工作区划分导致的历史兼容问题。
+
+### 与远端模式的关系
+
+远端 `--remote` 只是切换了连接通道：客户端把提示词通过现有服务端连接提交，服务端负责环境选择、线程创建和事件回放。因此，`TargetRequired` 与 `environment_id` 的约束在服务端 side 生效；远端 CLI 仍然不需要也不允许传入 `--cd`、`--worktree`、`--sandbox` 等本地工作区选项。远端 resume 也只支持按 UUID 精确恢复，无法依赖本地工作区历史解析多环境目标。
+
+**章节来源**
+- [codex-rs/exec/src/remote.rs:8-57](file://codex-rs/exec/src/remote.rs#L8-L57)
+- [codex-rs/core/src/environment_selection.rs:1451-1468](file://codex-rs/core/src/environment_selection.rs#L1451-L1468)
+
 ## 依赖关系分析
 
 exec 的核心依赖链如下：
@@ -559,6 +669,9 @@ graph LR
     ExecCore --> Worktree["工作区管理器"]
     ExecCore --> Protocol["协议事件模型"]
     ExecCore --> RemoteBranch["远端执行分支"]
+    ExecCore --> EnvSelection["执行环境选择"]
+    EnvSelection --> EnvIdPair["环境 ID 配对类型"]
+    EnvSelection --> ApplyPatch["补丁工具解析"]
 ```
 
 **图表来源**
@@ -566,11 +679,12 @@ graph LR
 - [codex-rs/exec/src/lib.rs:273-360](file://codex-rs/exec/src/lib.rs#L273-L360)
 - [codex-rs/exec/src/event_processor.rs:1-47](file://codex-rs/exec/src/event_processor.rs#L1-L47)
 - [codex-rs/exec/src/remote.rs:60-148](file://codex-rs/exec/src/remote.rs#L60-L148)
+- [codex-rs/core/src/environment_selection.rs:1-60](file://codex-rs/core/src/environment_selection.rs#L1-L60)
 
 **章节来源**
 - [codex-rs/exec/src/main.rs:1-48](file://codex-rs/exec/src/main.rs#L1-L48)
 - [codex-rs/exec/src/lib.rs:273-360](file://codex-rs/exec/src/lib.rs#L273-L360)
-- [codex-rs/exec/src/event_processor.rs:1-47](file://codex-rs/exec/event_processor.rs#L1-L47)
+- [codex-rs/exec/src/event_processor.rs:1-47](file://codex-rs/exec/src/event_processor.rs#L1-L47)
 - [codex-rs/exec/src/remote.rs:1-148](file://codex-rs/exec/src/remote.rs#L1-L148)
 
 ## 性能考虑
@@ -636,6 +750,21 @@ graph LR
 - [codex-rs/exec/src/remote.rs:8-57](file://codex-rs/exec/src/remote.rs#L8-L57)
 - [codex-rs/exec/src/remote.rs:90-130](file://codex-rs/exec/src/remote.rs#L90-L130)
 
+### 多环境目标约束导致的调用失败
+
+| 现象 | 原因 | 处理方式 |
+|---|---|---|
+| 工具调用报告目标环境必填 | turn 选择了多个执行器，且工具未携带 `environment_id`。 | 在工具参数中显式指定 `environment_id`。 |
+| 报告 unknown turn environment id | `environment_id` 不属于本次 turn 的 selections。 | 修正为实际选定的执行器 ID，不要硬编码 registry 名称。 |
+| 报告选中环境不可用 | 目标环境仍在启动或启动失败。 | 检查环境准备状态；权限评估会仍将其视为 pending，但不把它当作 ready environment。 |
+| 报告 no execution environment is selected | turn 完全没有选定任何执行器。 | 检查配置或模型返回的 turn environment request。 |
+| 旧版 `apply_patch` 缺少 `environment_id` 后行为不符合预期 | 多环境场景下不再自动回落到首个环境。 | 补齐补丁头部的 `Environment ID: <id>` 与工具参数中的 `environment_id`。 |
+
+**章节来源**
+- [codex-rs/core/src/environment_selection.rs:1258-1266](file://codex-rs/core/src/environment_selection.rs#L1258-L1266)
+- [codex-rs/core/src/environment_selection.rs:1451-1468](file://codex-rs/core/src/environment_selection.rs#L1451-L1468)
+- [codex-rs/environment-id/src/lib.rs:1-37](file://codex-rs/environment-id/src/lib.rs#L1-L37)
+
 ### 输出无法被脚本正确解析
 
 如果脚本期望只捕获最终消息，请检查：
@@ -697,6 +826,7 @@ graph LR
 - 如果需要隔离工作区，使用 `--worktree`，并确保 CI 具备 Git 支持。
 - 在共享执行基础设施中优先考虑 `--remote`，以减少本地启动开销并统一配置源。
 - 对远端 resume 始终提供明确的 UUID，不要依赖 `--last`。
+- 当 turn 可能涉及多个执行器时，始终为 `apply_patch` 等工具显式填写 `environment_id`；不要依赖“唯一环境自动成为目标”的历史便利，这并非稳定契约。
 
 [本节为通用指导，不直接分析具体代码片段]
 
@@ -712,4 +842,6 @@ graph LR
 
 新增的 `--remote` 远端执行模式把 exec 的定位从“本地一次性进程 + 嵌入式服务”扩展到“轻量客户端 + 已有应用服务器”。远端模式只负责提示词、UUID resume 和输出展示；模型、沙箱、工作区、信任、配置等代理能力应部署在服务端，从而减少客户端与执行环境之间的语义分裂。
 
-当前仓库源码没有暴露 `--timeout` 参数，也没有统一的 `return_code` 映射逻辑。因此，在自动化中应同时关注进程退出码、JSONL 事件和最终消息文件，并结合远端模式特有的参数校验、连接与线程状态错误，获得最稳健的执行判断。
+在本组变更之后，非交互执行还需要关注多环境 turn 的目标显式规则：`codex-rs/environment-id` crate 引入的 `EnvironmentIdPair` 把注册执行器 ID 与 session 内模型别名配对管理，`TurnEnvironmentSnapshot::environment_ids` 按选择顺序分配并缓存这些别名，而 `resolve_env` 在唯一选择时为默认目标回退、在多选择时返回 `TargetRequired`。相应地，`apply_patch` 等 executor 工具的 target 参数解析迁移到统一的 execution environment selection 校验，补丁头部的 `Environment ID: <id>` 行继续保留，以保证人工审阅和历史可追溯。
+
+当前仓库源码没有暴露 `--timeout` 参数，也没有统一的 `return_code` 映射逻辑。因此，在自动化中应同时关注进程退出码、JSONL 事件和最终消息文件，并结合远端模式特有的参数校验、连接与线程状态错误，以及多环境目标约束带来的 `TargetRequired`、`NotSelected`、`Unavailable`、`NoSelection` 四类环境错误，获得最稳健的执行判断。

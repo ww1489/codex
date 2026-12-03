@@ -7,6 +7,10 @@
 - [core/mcp_tool_approval_templates.rs](file://codex-rs/core/src/mcp_tool_approval_templates.rs)
 - [core/mcp_openai_file.rs](file://codex-rs/core/src/mcp_openai_file.rs)
 - [connectors/src/lib.rs](file://codex-rs/connectors/src/lib.rs)
+- [protocol/dynamic_tools.rs](file://codex-rs/protocol/src/dynamic_tools.rs)
+- [app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts)
+- [app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts)
 </cite>
 
 ## 目录
@@ -16,24 +20,31 @@
 4. [工具绑定、可见性与准备调用](#工具绑定可见性与准备调用)
 5. [连接与会话管理](#连接与会话管理)
 6. [工具执行流程](#工具执行流程)
-7. [Codex Apps 工具增强](#codex-apps-工具增强)
-8. [OpenAI 文件参数桥接](#openai-文件参数桥接)
-9. [可审批模板与认证交互](#可审批模板与认证交互)
-10. [安全、权限与审计](#安全权限与审计)
-11. [协议实现要点与开发指南](#协议实现要点与开发指南)
-12. [依赖关系分析](#依赖关系分析)
-13. [性能与可扩展性](#性能与可扩展性)
-14. [故障排查指南](#故障排查指南)
-15. [结论](#结论)
+7. [动态工具返回值结构](#动态工具返回值结构)
+8. [Codex Apps 工具增强](#codex-apps-工具增强)
+9. [OpenAI 文件参数桥接](#openai-文件参数桥接)
+10. [可审批模板与认证交互](#可审批模板与认证交互)
+11. [安全、权限与审计](#安全权限与审计)
+12. [协议实现要点与开发指南](#协议实现要点与开发指南)
+13. [依赖关系分析](#依赖关系分析)
+14. [性能与可扩展性](#性能与可扩展性)
+15. [故障排查指南](#故障排查指南)
+16. [结论](#结论)
 
 ## 简介
 本文档说明 Codex 仓库中面向模型的工具调用栈：上层运行时代码通过 `codex-mcp` 暴露的 `PreparedMcpCall`、`ToolInfo`、`SandboxState`、可信访问上下文和认证交互 API，完成从 MCP 工具发现到远端工具调用的完整生命周期；并说明 `codex/core` 如何将会话、审批、审计、沙箱策略以及 OpenAI 文件上传集成到这一路径中。
 
 需要特别注意：旧版以“模型级 MCP Search 路由”描述的实现已不存在。源码目录中不再包含 `codex-rs/codex-mcp/src/model_search.rs` 或 `codex-rs/core/src/model_search.rs`，也不存在 `connector_openai_search_service.web_run` 这类动态选择搜索提供者的代码。当前行为由调用上下文决定：对于 MCP 工具，核心层解析 JSON 参数、注入托管文件上传和调用元数据、走 MCP 调用流程；对于普通 App/Connector 行为，则通过 `connectors` 中的连接器运行时管理。因此，不能把文档中仍存在的“模型列表 / web_search_provider”等概念当作真实实现继续扩展。
 
+本次更新还会补充动态工具返回值的结构化内容与错误形式，以及 `PromptWellbeingResult` 的类型含义。这些类型属于生成产物：Rust 侧在 `codex-rs/protocol/src/dynamic_tools.rs` 等模块使用 `ts_rs::TS` 导出后，再由构建流程生成 `app-server-protocol/schema/typescript/v2` 下的 TypeScript 定义。
+
 **章节来源**
 - [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
 - [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
+- [protocol/dynamic_tools.rs:1-200](file://codex-rs/protocol/src/dynamic_tools.rs#L1-L200)
+- [app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts:1-10](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts#L1-L10)
+- [app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts:1-5](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts#L1-L5)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts:1-8](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts#L1-L8)
 
 ## 组件范围与边界
 Codex 对 MCP 工具有两层主要关注点：
@@ -44,12 +55,15 @@ Codex 对 MCP 工具有两层主要关注点：
 | 调用集成层 | `codex/core`（`mcp_tool_call.rs`） | 解析工具参数、计算调用项、构造审核请求、注入托管上下文、记录指标、处理错误结果 | 不直接管理 RMCP 传输、连接池或底层握手 |
 | 文件参数桥接 | `codex/core`（`mcp_openai_file.rs`） | 读取 `_meta["openai/fileParams"]`、上传文件、改写工具参数 | 不定义 MCP 工具元数据格式本身 |
 | 连接器运行时 | `codex-connectors` | 承载 `ConnectorRuntimeManager` 及后端应用工具的运行期结构 | 不在本仓库 MCP 协议文件中直接声明为独立 crate，但被 `codex-mcp` 作为向后兼容别名使用 |
+| 动态工具响应 | `codex-protocol`、`app-server-protocol/typescript v2` | 定义 `DynamicToolCallResult`、`DynamicToolResultFormat` 和 `PromptWellbeingResult`，并由 Rust → TypeScript 生成器导出 | 不是独立的 MCP 服务器协议，而是 Core 层与应用协议之间的返回值契约 |
 
 ```mermaid
 graph TB
     Core["core<br/>mcp_tool_call.rs"] --> McpApi["codex-mcp<br/>公开 API"]
     Core --> Approval["mcp_tool_approval_templates.rs"]
     Core --> OpenaiFile["mcp_openai_file.rs"]
+    Core --> DynamicTools["dynamic_tools.rs"]
+    DynamicTools --> TSv2["app-server-protocol<br/>typescript v2 生成产物"]
     McpApi --> Binding["binding.rs"]
     McpApi --> Pool["connection_pool.rs"]
     McpApi --> Rmcp["rmcp_client.rs"]
@@ -61,12 +75,14 @@ graph TB
 - [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
 - [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
 - [core/mcp_openai_file.rs:1-20](file://codex-rs/core/src/mcp_openai_file.rs#L1-L20)
+- [protocol/dynamic_tools.rs:1-200](file://codex-rs/protocol/src/dynamic_tools.rs#L1-L200)
 
 **章节来源**
 - [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
 - [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
 - [core/mcp_openai_file.rs:1-20](file://codex-rs/core/mcp_openai_file.rs#L1-L20)
 - [connectors/src/lib.rs](file://codex-rs/connectors/src/lib.rs)
+- [protocol/dynamic_tools.rs:1-200](file://codex-rs/protocol/src/dynamic_tools.rs#L1-L200)
 
 ## MCP 运行时入口与公开 API
 `codex-mcp` 的 `lib.rs` 不是单一启动器，而是公开 `codex-mcp` 所有子模块的稳定 API 给 `codex/core` 和其他消费方。重点包括：
@@ -161,6 +177,52 @@ sequenceDiagram
 **章节来源**
 - [core/mcp_tool_call.rs:1-220](file://codex-rs/core/src/mcp_tool_call.rs#L1-L220)
 - [core/mcp_tool_call.rs:575-593](file://codex-rs/core/src/mcp_tool_call.rs#L575-L593)
+
+## 动态工具返回值结构
+动态工具的返回值不是单纯的文本内容数组。根据 Rust 侧 `codex-protocol` 中的 `DynamicToolCallResult` 枚举及其 `ts_rs::TS` 导出行为，TypeScript 产物 `DynamicToolCallResult` 现在是以下联合类型：
+
+| 字段组合 | 语义 | 典型来源 |
+|---|---|---|
+| `{contentItems, success}` | 保留原有内容项序列，同时带上调用成功标志 | `DynamicToolResponse` |
+| `{structuredContent: JsonValue, success: boolean}` | 返回任意结构化 JSON，并把 `isError` 由 `success` 推导 | `DynamicToolCallResult::StructuredContent` |
+| `{errorMessage: string, success: false}` | 表示显式失败的错误结果 | `DynamicToolCallResult::Error` |
+
+新增常量类型 `DynamicToolResultFormat` 目前只包含 `"structuredContent"`，用于把结构化内容形式与既有内容项形式分开标注。Core 层在 `tools/handlers/dynamic.rs` 中把 `StructuredContent` 和 `Error` 转换为本地结果对象：结构化内容会被序列化为 `structuredContent` 字段附加到文本结果之上，而错误结果则以 `isError: true` 和 `errorMessage` 作为文本提示返回。这样，调用方既可以看到可读文本，也可以拿到结构化数据。
+
+因此，“W094 动态工具返回值”表格应从只包含内容项扩展为上述三种明确形状，并在注释中标明 TypeScript 定义来自 `app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts`，格式枚举来自 `DynamicToolResultFormat.ts`，而 `PromptWellbeingResult` 由同一生成链路导出，描述单个评分输入项的 well-being 评估。
+
+`PromptWellbeingResult` 包含三个字段：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `inputItemId` | `string` | 被测评分输入项的唯一标识 |
+| `scores` | `Record<string, number>` | 标签到数值评分的映射 |
+| `labels` | `Array<string>` | 评分维度对应的可读标签 |
+
+这个类型通常随 prompt 决策历史一起出现在应用协议 v2 消息中；Rust 侧通过 `app-server-protocol` 的 `v2/item.rs` 把 `PromptWellbeingResult` 重新导出为协议字段，测试也演示了 `promptWellbeingResults` 的空值、空数组与带 `U-S4` 评分等往返场景。
+
+```mermaid
+flowchart TD
+    RustEnum["DynamicToolCallResult<br/>Rust 枚举"] --> Generation["ts_rs::TS 生成过程"]
+    Generation --> TSUnion["typescript v2<br/>DynamicToolCallResult 联合类型"]
+    RustEnum --> Format["DynamicToolResultFormat<br/>\"structuredContent\""]
+    RustEnum --> Wellbeing["PromptWellbeingResult<br/>inputItemId + scores + labels"]
+    TSUnion --> Consumers["Core 动态工具处理器<br/>TUI 与外部消费者"]
+```
+
+**图表来源**
+- [protocol/dynamic_tools.rs:60-100](file://codex-rs/protocol/src/dynamic_tools.rs#L60-L100)
+- [app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts:1-10](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts#L1-L10)
+- [app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts:1-5](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts#L1-L5)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts:1-8](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts#L1-L8)
+- [core/tools/handlers/dynamic.rs:180-240](file://codex-rs/core/src/tools/handlers/dynamic.rs#L180-L240)
+
+**章节来源**
+- [protocol/dynamic_tools.rs:60-100](file://codex-rs/protocol/src/dynamic_tools.rs#L60-L100)
+- [app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts:1-10](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts#L1-L10)
+- [app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts:1-5](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts#L1-L5)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts:1-8](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts#L1-L8)
+- [core/tools/handlers/dynamic.rs:180-240](file://codex-rs/core/src/tools/handlers/dynamic.rs#L180-L240)
 
 ## Codex Apps 工具增强
 `CODEX_APPS_MCP_SERVER_NAME` 是一个特殊的 MCP 服务器标识。当目标服务器是该名字时，核心层对调用有额外行为：
@@ -260,14 +322,16 @@ MCP 工具的安全机制分布在多处：
 - “可信访问等于全局绕过权限” —— 它只是附加审计和最小上下文，并不替代权限检查；
 - “任意 MCP 工具都可以上传 OpenAI 文件” —— 只有带 `openai/fileParams` metadata 且满足认证与环境能力的工具才能走该路径；
 - “所有认证失败都触发交互式授权” —— 只有连接器认证失败结果才会被识别为认证类交互；
-- “Web Search 仍通过 `web_search_provider` 或 `model_search` 路由选择提供方” —— 该实现已被移除，当前行为由调用链和 MCP 工具元数据决定。
+- “Web Search 仍通过 `web_search_provider` 或 `model_search` 路由选择提供方” —— 该实现已被移除，当前行为由调用链和 MCP 工具元数据决定；
+- “结构化结构化内容可以隐藏错误” —— `structuredContent` 与 `success` 仍由 `DynamicToolCallResult.success()` 统一解释，错误分支会把 `success` 视为失败。
 
 **章节来源**
 - [core/mcp_tool_call.rs:43-60](file://codex-rs/core/src/mcp_tool_call.rs#L43-L60)
 - [core/mcp_tool_call.rs:198-205](file://codex-rs/core/src/mcp_tool_call.rs#L198-L205)
 - [core/mcp_tool_call.rs:1530-1543](file://codex-rs/core/src/mcp_tool_call.rs#L1530-L1543)
 - [core/mcp_tool_call.rs:2188-2196](file://codex-rs/core/src/mcp_tool_call.rs#L2188-L2196)
-- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/src/mcp_openai_file.rs#L112-L200)
+- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/mcp_openai_file.rs#L112-L200)
+- [protocol/dynamic_tools.rs:60-100](file://codex-rs/protocol/src/dynamic_tools.rs#L60-L100)
 
 ## 协议实现要点与开发指南
 如果你要实现一个 MCP 工具或服务端，建议遵守以下边界和约定：
@@ -282,19 +346,27 @@ MCP 工具的安全机制分布在多处：
 | 文件上传 | 如果工具需要读取本地路径并上传到 OpenAI，请配合 `openai/fileParams`，并确保环境变量、认证和目标执行器支持沙箱文件流式读取 |
 | 审计 | 不要在未确认受信任上下文的情况下注入 `openai/entitlementContext`；可信访问必须由可信路径授权 |
 | 调试 | 利用工具审批模板、调用指标、连接数和启动日志定位问题 |
+| 动态工具结果 | 若需要返回结构化 JSON，请使用 `structuredContent` 加上 `success`；显式错误使用 `errorMessage` 与 `success: false`；内容项路径则继续返回 `contentItems` |
+| Well-being 评分 | 如需要对某条 prompt 输入进行风险评估，使用 `PromptWellbeingResult`，并为每个输入项填写 `inputItemId`、`scores` 和 `labels` |
+| 生成型协议定义 | `DynamicToolCallResult`、`DynamicToolResultFormat` 和 `PromptWellbeingResult` 是由 Rust 注解导出的 TypeScript 产物，不要手工修改 `app-server-protocol/schema/typescript/v2` 下的文件 |
 
 **章节来源**
-- [core/mcp_openai_file.rs:1-55](file://codex-rs/core/src/mcp_openai_file.rs#L1-L55)
-- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/src/mcp_tool_call.rs#L941-L1005)
-- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L1-L60)
+- [core/mcp_openai_file.rs:1-55](file://codex-rs/core/mcp_openai_file.rs#L1-L55)
+- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/mcp_tool_call.rs#L941-L1005)
+- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/mcp_tool_approval_templates.rs#L1-L60)
+- [protocol/dynamic_tools.rs:60-100](file://codex-rs/protocol/src/dynamic_tools.rs#L60-L100)
+- [app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts:1-10](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts#L1-L10)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts:1-8](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts#L1-L8)
 
 ## 依赖关系分析
-当前 Wiki 草稿引用了一些可能不再存在的文件，例如 `server.rs`、`connection_manager.rs`、`binding.rs`、`tools.rs`、`catalog.rs`、`rmcp_client.rs`、`auth_elicitation.rs`、`sandbox_metadata.rs`、`trusted_access.rs` 以及 `codex-mcp/README.md`、`scripts/mcp_conformance/README.md`。这些文件名或相对路径可能与当前目录组织不一致，因此不再作为权威引用；更可靠的证据来自已经分析过的四个文件：
+当前 Wiki 引用了一些可能不再存在的文件，例如 `server.rs`、`connection_manager.rs`、`binding.rs`、`tools.rs`、`catalog.rs`、`rmcp_client.rs`、`auth_elicitation.rs`、`sandbox_metadata.rs`、`trusted_access.rs` 以及 `codex-mcp/README.md`、`scripts/mcp_conformance/README.md`。这些文件名或相对路径可能与当前目录组织不一致，因此不再作为权威引用；更可靠的证据来自已分析过的文件和新的协议产物：
 
 - `codex-mcp/src/lib.rs`：公开 API 清单和类型别名；
 - `core/src/mcp_tool_call.rs`：工具参数解析、Codex Apps 增强、审批、认证交互、遥测；
 - `core/src/mcp_tool_approval_templates.rs`：可审批模板渲染；
-- `core/src/mcp_openai_file.rs`：OpenAI 文件参数桥接。
+- `core/src/mcp_openai_file.rs`：OpenAI 文件参数桥接；
+- `protocol/src/dynamic_tools.rs`：动态工具规范、返回结果枚举和命名空间聚合；
+- `app-server-protocol/schema/typescript/v2`：由 Rust 生成器的产物，描述 `DynamicToolCallResult`、`DynamicToolResultFormat` 与 `PromptWellbeingResult`。
 
 由于更新原因中标注的删除文件（`codex-rs/codex-mcp/src/model_search.rs`、`codex-rs/core/src/model_search.rs`）不再存在于源目录中，本次更新不会保留任何无法验证的行为，也不会基于已删除的路径绘制新的依赖图。
 
@@ -304,17 +376,24 @@ graph LR
     McpPublic --> CoreCall["core/mcp_tool_call.rs"]
     CoreCall --> Template["core/mcp_tool_approval_templates.rs"]
     CoreCall --> FileBridge["core/mcp_openai_file.rs"]
+    CoreCall --> DynamicTools["protocol/dynamic_tools.rs"]
+    DynamicTools --> TSv2["typescript v2<br/>DynamicToolCallResult / DynamicToolResultFormat / PromptWellbeingResult"]
 ```
 
 **图表来源**
 - [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
 - [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
+- [protocol/dynamic_tools.rs:1-200](file://codex-rs/protocol/src/dynamic_tools.rs#L1-L200)
 
 **章节来源**
 - [codex-mcp/lib.rs:1-154](file://codex-rs/codex-mcp/src/lib.rs#L1-L154)
 - [core/mcp_tool_call.rs:1-60](file://codex-rs/core/src/mcp_tool_call.rs#L1-L60)
-- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L1-L60)
-- [core/mcp_openai_file.rs:1-20](file://codex-rs/core/src/mcp_openai_file.rs#L1-L20)
+- [core/mcp_tool_approval_templates.rs:1-60](file://codex-rs/core/mcp_tool_approval_templates.rs#L1-L60)
+- [core/mcp_openai_file.rs:1-20](file://codex-rs/core/mcp_openai_file.rs#L1-L20)
+- [protocol/dynamic_tools.rs:1-200](file://codex-rs/protocol/src/dynamic_tools.rs#L1-L200)
+- [app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts:1-10](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolCallResult.ts#L1-L10)
+- [app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts:1-5](file://codex-rs/app-server-protocol/schema/typescript/v2/DynamicToolResultFormat.ts#L1-L5)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts:1-8](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts#L1-L8)
 
 ## 性能与可扩展性
 已验证的优化点和扩展点：
@@ -322,16 +401,20 @@ graph LR
 - **条件性增强**：Codex Apps 工具的条件分支仅在目标服务器为该特殊名称时生效，减少普通 MCP 工具的判断开销。
 - **认证交互筛选**：只有连接器认证失败才会触发交互式授权，不会对所有错误都做用户交互。
 - **模板降级**：模板 schema 不匹配时记录警告并返回 `None`，不会阻止整个工具调用。
+- **动态结果分类**：`DynamicToolCallResult` 把内容项、结构化内容和错误三者区分开，`success()` 能统一计算是否成功，从而避免上层重复判断。
 - **扩展方式**：
   - 添加新模板：扩展 `consequential_tool_message_templates.json` 并维护 schema version；
   - 新增文件参数字段：在 `openai/fileParams` 中声明字段，并由核心层自动迭代处理；
   - 新增调用元数据：使用安全的 key（如 `MCP_TOOL_CODEX_APPS_META_KEY`）写入，由核心层显式解析；
-  - 新增连接器交互：遵循现有认证失败结果和 elicitation plan 模式。
+  - 新增连接器交互：遵循现有认证失败结果和 elicitation plan 模式；
+  - 新增结构化输出：通过在 Rust 枚举中添加字段来扩展 `DynamicToolCallResult`，然后由 ts-rs 重新生成 TypeScript 产物；
+  - 新增评分维度：为 `PromptWellbeingResult.scores` 增加新键，并通过 `labels` 保持一致的人类可读名称。
 
 **章节来源**
-- [core/mcp_openai_file.rs:57-110](file://codex-rs/core/src/mcp_openai_file.rs#L57-L110)
-- [core/mcp_tool_approval_templates.rs:30-55](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L30-L55)
-- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/src/mcp_tool_call.rs#L941-L1005)
+- [core/mcp_openai_file.rs:57-110](file://codex-rs/core/mcp_openai_file.rs#L57-L110)
+- [core/mcp_tool_approval_templates.rs:30-55](file://codex-rs/core/mcp_tool_approval_templates.rs#L30-L55)
+- [core/mcp_tool_call.rs:941-1005](file://codex-rs/core/mcp_tool_call.rs#L941-L1005)
+- [protocol/dynamic_tools.rs:60-100](file://codex-rs/protocol/src/dynamic_tools.rs#L60-L100)
 
 ## 故障排查指南
 | 现象 | 已验证可能原因 | 排查建议 |
@@ -342,12 +425,17 @@ graph LR
 | 可审批模板未显示自定义问题 | 模板 schema version 不匹配，或缺少 server/connector/tool 精确匹配 | 检查模板 schema version、server_name、connector_id、tool_title |
 | 工具元数据丢失 | 调用跨连接后目录刷新，上下文不再有效 | 检查 `uses_connection_from` 和上下文失效分支 |
 | 搜索结果不符合预期 | 不应假设仍有 `web_search_provider` 或 `model_search` 路由 | 检查是否为 MCP 工具，还是普通 connector 调用路径 |
+| 动态工具结构化内容丢失 | 返回值只提供了内容项，没有设置 `structuredContent` | 确认动态工具返回的是 `StructuredContent` 变体，并且 `success` 与结构化数据已填写 |
+| 动态工具错误仍被视为成功 | 使用了 `structuredContent` 但把 `success` 写为 `true`，或未使用 `errorMessage` | 对照 `DynamicToolCallResult` 的三个联合分支，确保 `Error` 分支使用 `errorMessage` 和 `success: false` |
+| Well-being 评分未在历史中呈现 | `promptWellbeingResults` 为空或未设置 `inputItemId` | 检查 `PromptWellbeingResult.inputItemId`、`scores` 与 `labels` 是否齐全 |
 
 **章节来源**
 - [core/mcp_tool_call.rs:130-160](file://codex-rs/core/src/mcp_tool_call.rs#L130-L160)
 - [core/mcp_tool_call.rs:971-1005](file://codex-rs/core/src/mcp_tool_call.rs#L971-L1005)
-- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/src/mcp_openai_file.rs#L112-L200)
-- [core/mcp_tool_approval_templates.rs:30-55](file://codex-rs/core/src/mcp_tool_approval_templates.rs#L30-L55)
+- [core/mcp_openai_file.rs:112-200](file://codex-rs/core/mcp_openai_file.rs#L112-L200)
+- [core/mcp_tool_approval_templates.rs:30-55](file://codex-rs/core/mcp_tool_approval_templates.rs#L30-L55)
+- [protocol/dynamic_tools.rs:60-100](file://codex-rs/protocol/src/dynamic_tools.rs#L60-L100)
+- [app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts:1-8](file://codex-rs/app-server-protocol/schema/typescript/v2/PromptWellbeingResult.ts#L1-L8)
 
 ## 结论
 Codex 的 MCP 工具栈在当前仓库中以两个清晰层运行：
@@ -355,3 +443,5 @@ Codex 的 MCP 工具栈在当前仓库中以两个清晰层运行：
 - `core` 的 `mcp_tool_call.rs` 负责会话层集成，包括参数解析、OpenAI 文件上传桥接、Codex Apps 增强、可审批模板、认证交互和结果后处理。
 
 更重要的是，历史文档中可能出现的“模型级 Search MCP 路由”“`web_search_provider`”“`connector_openai_search_service.web_run`”等路径已经不存在于当前源码中。当前对工具的执行仍然遵循 MCP 调用模型；如果工具不是 MCP，则应查看 `connectors` 中的连接器运行时，而不继续在本文中添加不存在的路由描述。对外呈现时应明确：模型侧看到的 App 工具集合背后是 MCP 协议、连接器运行时与核心层集成的组合，而不是单一“Search MCP 服务”。
+
+本次更新进一步明确了动态工具的返回值结构：`DynamicToolCallResult` 不再是仅有内容项的简单回复，而是内容项、结构化内容和错误三种形式组成的联合类型；`DynamicToolResultFormat` 提供了 `"structuredContent"` 枚举值；`PromptWellbeingResult` 则为 prompt 输入项的评分结果提供 `inputItemId`、`scores` 和 `labels`。这三个 TypeScript 文件都是生成产物，其权威语义仍应回溯到 `protocol/src/dynamic_tools.rs` 中的 Rust 定义。
