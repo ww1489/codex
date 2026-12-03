@@ -11,7 +11,6 @@ use codex_tui::ExitReason;
 use codex_tui::run_main;
 use codex_utils_cli::CliConfigOverrides;
 use std::io::Write;
-use supports_color::Stream;
 
 #[derive(Parser, Debug)]
 struct TopCli {
@@ -26,6 +25,10 @@ fn main() -> anyhow::Result<()> {
     codex_build_info::initialize!();
     arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
         let top_cli = TopCli::parse();
+        top_cli
+            .config_overrides
+            .legacy_keys()
+            .map_err(anyhow::Error::msg)?;
         let mut inner = top_cli.inner;
         inner
             .config_overrides
@@ -46,10 +49,7 @@ fn main() -> anyhow::Result<()> {
             ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
         };
 
-        let color_enabled = supports_color::on(Stream::Stdout).is_some();
-        for line in exit_info.format_exit_messages(color_enabled) {
-            println!("{line}");
-        }
+        exit_info.print_exit_messages();
         if is_fatal {
             std::io::stdout().flush()?;
             std::process::exit(1);

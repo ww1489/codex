@@ -100,8 +100,8 @@ use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
+use codex_protocol::permissions::ReadDenyMatcher;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::RealtimeVoice;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol_test_support::ContentItemTestExt;
 use codex_utils_path_uri::LegacyAppPathString;
@@ -169,6 +169,7 @@ fn http_mcp(url: &str) -> McpServerConfig {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         },
         environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
         enabled: true,
@@ -1463,6 +1464,7 @@ fn config_toml_deserializes_model_availability_nux() {
         cfg.tui.expect("tui config should deserialize"),
         Tui {
             default_hosts: Default::default(),
+            default_cloud_environments: Default::default(),
             notification_settings: TuiNotificationSettings::default(),
             animations: true,
             screen_reader_detection_done: None,
@@ -1476,7 +1478,8 @@ fn config_toml_deserializes_model_availability_nux() {
             question_esc_back: true,
             raw_output_mode: false,
             fullscreen_transcript: true,
-            collapse_turn_details: false,
+            collapse_turn_details: true,
+            max_conversation_width: None,
             sidebar_width_percent: None,
             mouse_scroll_speed: None,
             copy_on_select: Default::default(),
@@ -2978,27 +2981,57 @@ async fn permission_profile_override_populates_runtime_permissions() -> std::io:
     Ok(())
 }
 
+#[test_case::test_case(false, None, "", None; "canonical")]
+#[test_case::test_case(true, None, "", None; "materialized")]
+#[test_case::test_case(true, Some(8), "glob_scan_max_depth = 2\n'~/**/*.key' = 'deny'", Some(8); "saved glob depth wins")]
+#[test_case::test_case(true, Some(2), "glob_scan_max_depth = 8\n'~/**/*.key' = 'deny'", Some(8); "configured glob depth wins")]
+#[test_case::test_case(true, None, "glob_scan_max_depth = 2\n'~/**/*.key' = 'deny'", None; "saved globs stay unbounded")]
+#[test_case::test_case(true, Some(8), "'~/**/*.key' = 'deny'", None; "configured globs stay unbounded")]
+#[test_case::test_case(true, Some(8), "", Some(8); "saved depth survives absent configured globs")]
+#[test_case::test_case(true, Some(8), "glob_scan_max_depth = 2", Some(8); "ignore depth without configured globs")]
 #[tokio::test]
-async fn persisted_read_only_respects_read_allowlist_and_drops_default_proxy() -> anyhow::Result<()>
-{
+async fn persisted_read_only_respects_read_allowlist_and_drops_default_proxy(
+    materialized: bool,
+    saved_glob_depth: Option<usize>,
+    configured_filesystem: &str,
+    expected_glob_depth: Option<usize>,
+) -> anyhow::Result<()> {
     let codex_home = TempDir::new()?;
     let cwd = TempDir::new()?;
-    let config_toml = toml::from_str(
+    let private = cwd.abs().join("private");
+    let saved = if materialized {
+        let mut file_system = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry::new(codex_home.abs().into(), FileSystemAccessMode::Read),
+            FileSystemSandboxEntry::new(private.clone().into(), FileSystemAccessMode::Deny),
+            FileSystemSandboxEntry::new(
+                FileSystemPath::GlobPattern {
+                    pattern: format!("{}/**/.env", cwd.path().display()),
+                },
+                FileSystemAccessMode::Deny,
+            ),
+        ]);
+        file_system.glob_scan_max_depth = saved_glob_depth;
+        PermissionProfile::from_runtime_permissions(&file_system, NetworkSandboxPolicy::Restricted)
+    } else {
+        PermissionProfile::read_only()
+    };
+    let config_toml = toml::from_str(&format!(
         r#"
 default_permissions = "dev"
 
 [permissions.dev.filesystem]
 ":workspace_roots" = "write"
+{configured_filesystem}
 
 [permissions.dev.network]
 enabled = true
 "#,
-    )?;
+    ))?;
     let config = Config::load_from_base_config_with_overrides(
         config_toml,
         ConfigOverrides {
             cwd: Some(cwd.path().to_path_buf()),
-            persisted_permission_profile: Some(PermissionProfile::read_only()),
+            persisted_permission_profile: Some(saved),
             ..Default::default()
         },
         codex_home.abs(),
@@ -3009,14 +3042,28 @@ enabled = true
         .effective_permission_profile()
         .to_runtime_permissions();
     let cwd = cwd.path();
+    let denied_reads =
+        ReadDenyMatcher::try_new_for_local_paths(&file_system, cwd).map_err(anyhow::Error::msg)?;
     assert_eq!(
         (
             file_system.can_read_local_path_with_cwd(cwd, cwd),
             file_system.can_write_local_path_with_cwd(cwd, cwd),
             file_system.can_read_local_path_with_cwd(codex_home.path(), cwd),
+            file_system.can_read_local_path_with_cwd(private.as_path(), cwd),
+            denied_reads
+                .is_some_and(|matcher| matcher.is_local_path_read_denied(&cwd.join("a/b/c/.env"))),
+            file_system.glob_scan_max_depth,
             network,
         ),
-        (true, false, false, NetworkSandboxPolicy::Restricted)
+        (
+            true,
+            false,
+            false,
+            !materialized,
+            materialized,
+            expected_glob_depth,
+            NetworkSandboxPolicy::Restricted
+        )
     );
     assert!(config.permissions.network.is_none());
     Ok(())
@@ -4810,6 +4857,7 @@ fn tui_config_missing_notifications_field_defaults_to_enabled() {
         tui,
         Tui {
             default_hosts: Default::default(),
+            default_cloud_environments: Default::default(),
             notification_settings: TuiNotificationSettings::default(),
             animations: true,
             screen_reader_detection_done: None,
@@ -4823,7 +4871,8 @@ fn tui_config_missing_notifications_field_defaults_to_enabled() {
             question_esc_back: true,
             raw_output_mode: false,
             fullscreen_transcript: true,
-            collapse_turn_details: false,
+            collapse_turn_details: true,
+            max_conversation_width: None,
             sidebar_width_percent: None,
             mouse_scroll_speed: None,
             copy_on_select: Default::default(),
@@ -6247,8 +6296,8 @@ async fn mcp_launch_cwds_follow_the_runtime_feature() -> anyhow::Result<()> {
     });
     let plugins_manager =
         plugins_manager_for_config(&config, auth_manager_from_optional_auth(/*auth*/ None));
-    assert!(!config.features.enabled(Feature::McpSharedReplCwd));
-    for enabled in [false, true, false] {
+    assert!(config.features.enabled(Feature::McpSharedReplCwd));
+    for enabled in [true, false, true] {
         let mut incoming = config.clone();
         incoming
             .features
@@ -7065,11 +7114,18 @@ async fn feedback_enabled_defaults_to_true() -> std::io::Result<()> {
 }
 
 #[test]
-fn web_search_mode_defaults_to_none_if_unset() {
+fn web_search_mode_defaults_to_cached_if_unset() {
     let cfg = ConfigToml::default();
     let features = Features::with_defaults();
 
-    assert_eq!(resolve_web_search_mode(&cfg, &features), None);
+    assert_eq!(
+        resolve_web_search_mode(
+            &cfg,
+            &features,
+            &Constrained::allow_any(WebSearchMode::Cached),
+        ),
+        WebSearchMode::Cached,
+    );
 }
 
 #[test]
@@ -7082,8 +7138,12 @@ fn web_search_mode_prefers_config_over_legacy_flags() {
     features.enable(Feature::WebSearchCached);
 
     assert_eq!(
-        resolve_web_search_mode(&cfg, &features),
-        Some(WebSearchMode::Live)
+        resolve_web_search_mode(
+            &cfg,
+            &features,
+            &Constrained::allow_any(WebSearchMode::Cached),
+        ),
+        WebSearchMode::Live
     );
 }
 
@@ -7097,8 +7157,12 @@ fn web_search_mode_disabled_overrides_legacy_request() {
     features.enable(Feature::WebSearchRequest);
 
     assert_eq!(
-        resolve_web_search_mode(&cfg, &features),
-        Some(WebSearchMode::Disabled)
+        resolve_web_search_mode(
+            &cfg,
+            &features,
+            &Constrained::allow_any(WebSearchMode::Cached),
+        ),
+        WebSearchMode::Disabled
     );
 }
 
@@ -7107,6 +7171,7 @@ fn web_search_mode_for_turn_preserves_indexed_for_disabled_permissions() {
     let web_search_mode = Constrained::allow_any(WebSearchMode::Indexed);
     let mode = resolve_web_search_mode_for_turn(
         &web_search_mode,
+        /*web_search_mode_was_explicit*/ true,
         &PermissionProfile::Disabled,
         ProviderCapabilities::default(),
     );
@@ -7120,6 +7185,7 @@ fn web_search_mode_for_turn_uses_preference_for_read_only() {
     let permission_profile = PermissionProfile::read_only();
     let mode = resolve_web_search_mode_for_turn(
         &web_search_mode,
+        /*web_search_mode_was_explicit*/ true,
         &permission_profile,
         ProviderCapabilities::default(),
     );
@@ -7132,6 +7198,7 @@ fn web_search_mode_for_turn_prefers_live_for_disabled_permissions() {
     let web_search_mode = Constrained::allow_any(WebSearchMode::Cached);
     let mode = resolve_web_search_mode_for_turn(
         &web_search_mode,
+        /*web_search_mode_was_explicit*/ true,
         &PermissionProfile::Disabled,
         ProviderCapabilities::default(),
     );
@@ -7145,6 +7212,7 @@ fn web_search_mode_for_turn_falls_back_when_provider_disallows_external_web_acce
         let web_search_mode = Constrained::allow_any(preferred);
         let mode = resolve_web_search_mode_for_turn(
             &web_search_mode,
+            /*web_search_mode_was_explicit*/ true,
             &PermissionProfile::Disabled,
             ProviderCapabilities {
                 external_web_access: false,
@@ -7179,6 +7247,7 @@ fn web_search_mode_for_turn_disables_when_external_access_and_cached_are_disallo
         })?;
         let mode = resolve_web_search_mode_for_turn(
             &web_search_mode,
+            /*web_search_mode_was_explicit*/ true,
             &PermissionProfile::Disabled,
             ProviderCapabilities {
                 external_web_access: false,
@@ -7196,6 +7265,7 @@ fn web_search_mode_for_turn_respects_disabled_for_disabled_permissions() {
     let web_search_mode = Constrained::allow_any(WebSearchMode::Disabled);
     let mode = resolve_web_search_mode_for_turn(
         &web_search_mode,
+        /*web_search_mode_was_explicit*/ true,
         &PermissionProfile::Disabled,
         ProviderCapabilities::default(),
     );
@@ -7220,6 +7290,7 @@ fn web_search_mode_for_turn_falls_back_when_live_is_disallowed() -> anyhow::Resu
     })?;
     let mode = resolve_web_search_mode_for_turn(
         &web_search_mode,
+        /*web_search_mode_was_explicit*/ true,
         &PermissionProfile::Disabled,
         ProviderCapabilities::default(),
     );
@@ -7249,6 +7320,7 @@ fn web_search_mode_for_turn_does_not_implicitly_select_indexed() -> anyhow::Resu
     })?;
     let mode = resolve_web_search_mode_for_turn(
         &web_search_mode,
+        /*web_search_mode_was_explicit*/ true,
         &PermissionProfile::Disabled,
         ProviderCapabilities::default(),
     );
@@ -8217,6 +8289,7 @@ async fn replace_mcp_servers_streamable_http_serializes_bearer_token() -> anyhow
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
@@ -8293,6 +8366,7 @@ async fn replace_mcp_servers_streamable_http_serializes_custom_headers() -> anyh
                     "DOCS_AUTH".to_string(),
                 )])),
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
@@ -8380,6 +8454,7 @@ async fn replace_mcp_servers_streamable_http_removes_optional_sections() -> anyh
                     "DOCS_AUTH".to_string(),
                 )])),
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
@@ -8420,6 +8495,7 @@ async fn replace_mcp_servers_streamable_http_removes_optional_sections() -> anyh
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
@@ -8496,6 +8572,7 @@ async fn replace_mcp_servers_streamable_http_isolates_headers_between_servers() 
                         "DOCS_AUTH".to_string(),
                     )])),
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
                 enabled: true,
@@ -8785,6 +8862,7 @@ async fn replace_mcp_servers_streamable_http_serializes_oauth_resource() -> anyh
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
@@ -9189,6 +9267,55 @@ max_section_entry_tokens = 1
             assert_eq!(result.is_err(), enabled);
         }
     }
+}
+
+#[tokio::test]
+async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
+    use codex_guardian_context::ElasticSection;
+    use codex_guardian_context::ElasticSectionLimits;
+
+    const AUDIO_RESERVATION_TOKENS: usize = 2_000;
+    const AUDIO_ENTRY_TOKENS: usize = 500;
+    const AUDIO_MAXIMUM_TOKENS: usize = 4_000;
+    let mut policy = core_test_support::guardian::elastic_budget_config();
+    let messages = policy.sections[&ElasticSection::TranscriptMessages];
+    policy.sections.insert(
+        ElasticSection::TranscriptMessages,
+        ElasticSectionLimits::new(
+            messages.min_total_section_tokens() - AUDIO_RESERVATION_TOKENS,
+            messages.max_section_entry_tokens(),
+        )
+        .unwrap(),
+    );
+    policy.sections.insert(
+        ElasticSection::TranscriptAudio,
+        ElasticSectionLimits::new(AUDIO_RESERVATION_TOKENS, AUDIO_ENTRY_TOKENS)
+            .unwrap()
+            .with_max_total_section_tokens(AUDIO_MAXIMUM_TOKENS)
+            .unwrap(),
+    );
+    let sections = toml::Value::try_from(&policy.sections).unwrap();
+    let home = TempDir::new().unwrap();
+    let config = Config::load_from_base_config_with_overrides(
+        toml::from_str(&format!(
+            "[features.guardianv2]\nsync_elastic_budgeting = true\nasync_elastic_budgeting = true\nsync_elastic_sections = {sections}\nasync_elastic_sections = {sections}"
+        ))
+        .unwrap(),
+        ConfigOverrides {
+            cwd: Some(home.path().to_path_buf()),
+            ..Default::default()
+        },
+        home.abs(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            config.guardian_sync_elastic_budget,
+            config.guardian_async_elastic_budget
+        ),
+        (Some(policy.clone()), Some(policy)),
+    );
 }
 
 #[tokio::test]
@@ -11031,6 +11158,7 @@ async fn test_requirements_web_search_mode_allowlist_does_not_warn_when_unset() 
     let fixture = create_test_fixture()?;
 
     let requirements_toml = codex_config::ConfigRequirementsToml {
+        gateway: None,
         config_server: None,
         model_provider: None,
         model_providers: None,
@@ -11056,6 +11184,7 @@ async fn test_requirements_web_search_mode_allowlist_does_not_warn_when_unset() 
         allow_managed_hooks_only: None,
         allow_appshots: None,
         allow_remote_control: None,
+        allow_local: None,
         allow_browser_and_computer_use: None,
         computer_use: None,
         browser_use: None,
@@ -12305,6 +12434,7 @@ async fn requirements_web_search_mode_overrides_danger_full_access_default() -> 
     assert_eq!(
         resolve_web_search_mode_for_turn(
             &config.web_search_mode,
+            config.web_search_mode_was_explicit,
             &config.permissions.effective_permission_profile(),
             ProviderCapabilities::default(),
         ),
@@ -12575,6 +12705,7 @@ async fn explicit_feature_config_is_normalized_by_requirements() -> std::io::Res
 [features]
 view_image = false
 shell_tool = true
+guardianv3.shadow_enabled = true
 "#,
     )?;
 
@@ -12587,6 +12718,7 @@ shell_tool = true
 [features]
 view_image = true
 shell_tool = false
+"guardianv3.shadow_enabled" = false
 "#,
             ),
         )
@@ -12595,6 +12727,7 @@ shell_tool = false
 
     assert!(config.features.enabled(Feature::ViewImage));
     assert!(!config.features.enabled(Feature::ShellTool));
+    assert!(!config.features.enabled(Feature::GuardianV3Shadow));
     assert!(
         !config
             .startup_warnings
@@ -12675,18 +12808,28 @@ fn retired_feature_requirements_do_not_pin_configured_values(
     Ok(())
 }
 
+#[test_case::test_case("", ApprovalsReviewer::AutoReview; "workspace")]
+#[test_case::test_case("approval_policy = 'never'", ApprovalsReviewer::User; "never")]
+#[test_case::test_case("model_provider = 'ollama'", ApprovalsReviewer::User; "other_provider")]
+#[test_case::test_case("approvals_reviewer = 'user'", ApprovalsReviewer::User; "explicit_manual")]
+#[test_case::test_case("[features]\nguardian_approval = false", ApprovalsReviewer::User; "disabled")]
 #[tokio::test]
-async fn approvals_reviewer_defaults_to_manual_only_without_guardian_feature() -> std::io::Result<()>
-{
+async fn approvals_reviewer_workspace_default(
+    contents: &str,
+    expected: ApprovalsReviewer,
+) -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
-
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        format!("default_permissions = ':workspace'\n{contents}"),
+    )?;
     let config = ConfigBuilder::without_managed_config_for_tests()
         .codex_home(codex_home.path().to_path_buf())
         .fallback_cwd(Some(codex_home.path().to_path_buf()))
         .build()
         .await?;
 
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
+    assert_eq!(config.approvals_reviewer, expected);
     Ok(())
 }
 
@@ -12721,16 +12864,16 @@ include_instructions = false
     Ok(())
 }
 
+#[test_case::test_case("default_permissions = ':read-only'"; "read_only")]
+#[test_case::test_case("default_permissions = ':danger-full-access'"; "full_access")]
+#[test_case::test_case("approval_policy = { granular = { sandbox_approval = false, rules = false, request_permissions = true, mcp_elicitations = false } }"; "granular_request_permissions")]
+#[test_case::test_case("approval_policy = { granular = { sandbox_approval = false, rules = false, request_permissions = false, mcp_elicitations = false } }"; "granular_no_requests")]
 #[tokio::test]
-async fn approvals_reviewer_stays_manual_only_when_guardian_feature_is_enabled()
--> std::io::Result<()> {
+async fn approvals_reviewer_stays_manual_outside_workspace_write(
+    contents: &str,
+) -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
-    std::fs::write(
-        codex_home.path().join(CONFIG_TOML_FILE),
-        r#"[features]
-guardian_approval = true
-"#,
-    )?;
+    std::fs::write(codex_home.path().join(CONFIG_TOML_FILE), contents)?;
 
     let config = ConfigBuilder::without_managed_config_for_tests()
         .codex_home(codex_home.path().to_path_buf())
@@ -12742,42 +12885,32 @@ guardian_approval = true
     Ok(())
 }
 
+#[test_case::test_case("default_permissions = ':workspace'", "allowed_approvals_reviewers = ['user']", ApprovalsReviewer::User; "require_manual")]
+#[test_case::test_case("default_permissions = ':read-only'", "allowed_approvals_reviewers = ['guardian_subagent']", ApprovalsReviewer::AutoReview; "require_auto_review")]
+#[test_case::test_case("default_permissions = ':workspace'\napproval_policy = 'never'", "allowed_approval_policies = ['on-request']", ApprovalsReviewer::AutoReview; "effective_approval_policy")]
 #[tokio::test]
-async fn approvals_reviewer_can_be_set_in_config_without_guardian_approval() -> std::io::Result<()>
-{
+async fn approvals_reviewer_defaults_follow_requirements(
+    contents: &str,
+    requirements: &str,
+    expected: ApprovalsReviewer,
+) -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
-    std::fs::write(
-        codex_home.path().join(CONFIG_TOML_FILE),
-        r#"approvals_reviewer = "user"
-"#,
-    )?;
-
-    let config = ConfigBuilder::without_managed_config_for_tests()
-        .codex_home(codex_home.path().to_path_buf())
-        .fallback_cwd(Some(codex_home.path().to_path_buf()))
-        .build()
-        .await?;
-
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
-    Ok(())
-}
-
-#[tokio::test]
-async fn requirements_disallowing_default_approvals_reviewer_falls_back_to_required_default()
--> std::io::Result<()> {
-    let codex_home = TempDir::new()?;
-
+    std::fs::write(codex_home.path().join(CONFIG_TOML_FILE), contents)?;
     let config = ConfigBuilder::without_managed_config_for_tests()
         .codex_home(codex_home.path().to_path_buf())
         .cloud_config_bundle(
-            CloudConfigBundleFixture::loader_with_enterprise_requirement(
-                r#"allowed_approvals_reviewers = ["guardian_subagent"]"#,
-            ),
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(requirements),
         )
         .build()
         .await?;
 
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(
+        (
+            config.approvals_reviewer,
+            config.requested_approvals_reviewer
+        ),
+        (expected, None)
+    );
     Ok(())
 }
 
@@ -14024,30 +14157,21 @@ experimental_realtime_ws_model = "realtime-test-model"
 }
 
 #[tokio::test]
-async fn realtime_config_partial_table_uses_realtime_defaults() -> std::io::Result<()> {
-    let cfg: ConfigToml = toml::from_str(
-        r#"
-[realtime]
-voice = "marin"
-"#,
-    )
-    .expect("TOML deserialization should succeed");
-
+async fn realtime_config_with_legacy_voice_uses_realtime_defaults() -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
-    let config = Config::load_from_base_config_with_overrides(
-        cfg,
-        ConfigOverrides::default(),
-        codex_home.abs(),
-    )
-    .await?;
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        "[realtime]\nvoice = \"marin\"",
+    )?;
+    let config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .fallback_cwd(Some(codex_home.path().to_path_buf()))
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+        .strict_config(/*strict_config*/ true)
+        .build()
+        .await?;
 
-    assert_eq!(
-        config.realtime,
-        RealtimeConfig {
-            voice: Some(RealtimeVoice::Marin),
-            ..RealtimeConfig::default()
-        }
-    );
+    assert_eq!(config.realtime, RealtimeConfig::default());
     Ok(())
 }
 
@@ -14059,7 +14183,6 @@ async fn realtime_loads_from_config_toml() -> std::io::Result<()> {
 version = "v2"
 type = "transcription"
 transport = "webrtc"
-voice = "cedar"
 "#,
     )
     .expect("TOML deserialization should succeed");
@@ -14070,7 +14193,7 @@ voice = "cedar"
             version: Some(RealtimeWsVersion::V2),
             session_type: Some(RealtimeWsMode::Transcription),
             transport: Some(RealtimeTransport::WebRtc),
-            voice: Some(RealtimeVoice::Cedar),
+            ..RealtimeToml::default()
         })
     );
 
@@ -14088,7 +14211,6 @@ voice = "cedar"
             version: RealtimeWsVersion::V2,
             session_type: RealtimeWsMode::Transcription,
             transport: RealtimeTransport::WebRtc,
-            voice: Some(RealtimeVoice::Cedar),
         }
     );
     Ok(())

@@ -17,7 +17,9 @@ use codex_network_proxy::NetworkProxyConfig;
 use codex_network_proxy::NetworkProxyConstraints;
 use codex_network_proxy::NetworkProxyHandle;
 use codex_network_proxy::NetworkProxyState;
+use codex_network_proxy::apply_environment_policy;
 use codex_network_proxy::build_config_state;
+use codex_network_proxy::environment_policy_from_config;
 use codex_network_proxy::host_and_port_from_network_addr;
 #[cfg(any(target_os = "windows", test))]
 use codex_network_proxy::managed_proxy_ports;
@@ -39,10 +41,10 @@ pub struct NetworkProxySpec {
     hard_deny_allowlist_misses: bool,
 }
 
-/// The primary attachment controls the shared proxy. The executor handling the call
-/// supplies local-binding semantics even when it inherits the controller policy.
+/// The executor handling the call determines whether it can use the shared proxy
+/// and supplies local-binding semantics when it inherits the controller policy.
 pub(crate) struct McpNetworkRoute<'a> {
-    pub(crate) primary_allows_proxy: bool,
+    pub(crate) target_allows_proxy: bool,
     pub(crate) local_binding: LocalBindingPolicy,
     pub(crate) owner: Option<&'a EnvironmentNetworkPolicy>,
 }
@@ -268,7 +270,7 @@ impl NetworkProxySpec {
 
     /// Returns proxy activation and traffic policy without controller-owned runtime settings.
     pub fn environment_policy(&self) -> EnvironmentNetworkPolicy {
-        EnvironmentNetworkPolicy::from_config(&self.config, self.hard_deny_allowlist_misses)
+        environment_policy_from_config(&self.config, self.hard_deny_allowlist_misses)
     }
 
     pub(crate) fn for_environment(
@@ -320,7 +322,7 @@ impl NetworkProxySpec {
                 permission_profile,
             )?,
         };
-        policy.apply_to(&mut spec.config);
+        apply_environment_policy(policy, &mut spec.config);
         spec.config.allow_local_binding =
             Some(routed_binding.unwrap_or_default().resolve(&spec.config));
         let protected_denials = spec.config.denied_domains().unwrap_or_default();
@@ -396,7 +398,7 @@ impl NetworkProxySpec {
         // controller vetoes that route, so file tools receive an offline policy.
         let proxy_active = match route.owner {
             Some(owner) => controller.map_or(owner.requires_proxy || direct_network, Self::enabled),
-            None => route.primary_allows_proxy && controller.is_some_and(Self::enabled),
+            None => route.target_allows_proxy && controller.is_some_and(Self::enabled),
         };
         let network_enabled = proxy_active || (route.owner.is_none() && direct_network);
         let spec = if let Some(owner) = route.owner {
