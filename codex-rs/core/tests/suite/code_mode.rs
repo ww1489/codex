@@ -2093,6 +2093,8 @@ async fn code_mode_mcp_metadata_keeps_originating_window_after_compaction() -> R
                 /*originator*/ None,
             )),
             protocol_mode: None,
+            request_hook: None,
+            auth_provider: None,
         }),
         gate: Mutex::new(Some((reached_tx, release_rx))),
     });
@@ -2836,6 +2838,8 @@ async fn result_metadata_preserves_results_within_request_budget(
             .with_extensions(result_metadata_relay(McpServerContribution::HostedApps {
                 config: Box::new(config),
                 protocol_mode: None,
+                request_hook: None,
+                auth_provider: None,
             }))
     } else {
         case.builder(apps_server.chatgpt_base_url, auth)
@@ -3083,14 +3087,14 @@ async fn result_metadata_follows_call_binding(
     if !host_owned {
         let mut extensions = ExtensionRegistryBuilder::<Config>::new();
         extensions.mcp_server_contributor(Arc::new(ResultMetadataTestControl {
-            server: Mutex::new(McpServerContribution::Set {
-                name: CODEX_APPS_MCP_SERVER_NAME.to_string(),
-                config: Box::new(codex_apps_mcp_server_config(
+            server: Mutex::new(McpServerContribution::set(
+                CODEX_APPS_MCP_SERVER_NAME.to_string(),
+                Box::new(codex_apps_mcp_server_config(
                     &apps_server.chatgpt_base_url,
                     /*apps_mcp_product_sku*/ None,
                     /*originator*/ None,
                 )),
-            }),
+            )),
             gate: Mutex::new(None),
         }));
         builder = builder.with_extensions(Arc::new(extensions.build()));
@@ -3328,6 +3332,8 @@ async fn code_mode_result_metadata_keeps_prepared_call_binding_across_runtime_re
                 /*originator*/ None,
             )),
             protocol_mode: None,
+            request_hook: None,
+            auth_provider: None,
         }),
         gate: Mutex::new(Some((reached_tx, release_rx))),
     });
@@ -3389,14 +3395,14 @@ async fn code_mode_result_metadata_keeps_prepared_call_binding_across_runtime_re
         true
     );
     // The next call uses an extension-owned binding, but the held call keeps its host proof.
-    *control.server.lock().unwrap() = McpServerContribution::Set {
-        name: CODEX_APPS_MCP_SERVER_NAME.to_string(),
-        config: Box::new(codex_apps_mcp_server_config(
+    *control.server.lock().unwrap() = McpServerContribution::set(
+        CODEX_APPS_MCP_SERVER_NAME.to_string(),
+        Box::new(codex_apps_mcp_server_config(
             &refreshed_apps.chatgpt_base_url,
             /*apps_mcp_product_sku*/ None,
             /*originator*/ None,
         )),
-    };
+    );
     let current_config = test.codex.config().await;
     let _ = test
         .codex
@@ -3479,6 +3485,8 @@ async fn code_mode_late_result_metadata_with_large_arguments_survives_waits() ->
                 /*originator*/ None,
             )),
             protocol_mode: None,
+            request_hook: None,
+            auth_provider: None,
         }),
         gate: Mutex::new(Some((reached_tx, release_rx))),
     });
@@ -7469,6 +7477,50 @@ async fn code_mode_deduplicates_printed_mcp_results_only_when_enabled(enabled: b
         run_code_mode_turn_with_builder(&server, "Check the timezone", code, builder).await?;
     let (output, _) = custom_tool_output_body_and_success(&follow_up.single_request(), "call-1");
     assert_eq!(serde_json::from_str::<Value>(&output)?, expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_can_decode_mcp_resources_larger_than_the_model_output_limit() -> Result<()> {
+    use serde_json::json;
+
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    AppsTestServer::mount(&server).await?;
+    let blob = BASE64_STANDARD.encode([0xab; 8_192]);
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "resources/read"})))
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"contents": [{"uri": "file:///data", "blob": blob}]},
+            }))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/api/codex/ps/mcp", server.uri());
+    let code = r#"
+const resource = await tools.read_mcp_resource({ server: "files", uri: "file:///data" });
+const bytes = Uint8Array.fromBase64(JSON.parse(resource).contents[0].blob);
+text([bytes.length, bytes.every(byte => byte === 0xab)]);
+"#;
+    let (_, follow_up) =
+        run_code_mode_turn_with_config(&server, "Read the binary resource", code, move |config| {
+            config.tool_output_token_limit = Some(1_000);
+            let files = serde_json::from_value(json!({"url": url})).unwrap();
+            config
+                .mcp_servers
+                .set(HashMap::from([("files".to_string(), files)]))
+                .unwrap();
+        })
+        .await?;
+    let (output, _) = custom_tool_output_body_and_success(&follow_up.single_request(), "call-1");
+    assert_eq!(output, "[8192,true]");
     Ok(())
 }
 

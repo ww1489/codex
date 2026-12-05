@@ -1332,6 +1332,7 @@ fn out_of_range_truncation_drops_pre_user_active_turn_prefix() {
         RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-2".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -1783,6 +1784,10 @@ async fn spawn_internal_guardian_session_preserves_windows_sandbox_proxy_setting
 async fn fork_internal_session_uses_only_the_selected_history() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;
+    config
+        .features
+        .disable(Feature::GuardianReuseParentCompaction)
+        .expect("use independent review history");
     config.codex_home = temp_dir.path().join("codex-home").abs();
     config.cwd = config.codex_home.abs();
     std::fs::create_dir_all(&config.codex_home).expect("create codex home");
@@ -1835,6 +1840,18 @@ async fn fork_internal_session_uses_only_the_selected_history() {
         }
     }
     assert_eq!(actual, selected);
+
+    let session = &reviewer.thread.session;
+    let fork = session.guardian_fork_history().await;
+    let [RolloutItem::Compacted(checkpoint), ..] = fork.as_slice() else {
+        panic!("expected a reviewer fork checkpoint");
+    };
+    assert_eq!(checkpoint.guardian_history, None);
+    assert_eq!(
+        checkpoint.replacement_history.as_deref(),
+        Some(session.clone_history().await.annotated_items())
+    );
+
     assert_eq!(
         reviewer.thread.config_snapshot().await.parent_thread_id,
         Some(parent.thread_id)
@@ -3770,6 +3787,7 @@ fn interrupted_fork_snapshot_appends_interrupt_boundary() {
             RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: None,
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -3801,6 +3819,7 @@ fn disabled_interrupted_fork_snapshot_appends_only_interrupt_event() {
             RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: None,
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -3840,6 +3859,7 @@ fn interrupted_snapshot_is_not_mid_turn() {
         RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: Some("turn-1".to_string()),
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -4027,6 +4047,7 @@ async fn interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_histor
         EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: None,
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -4097,6 +4118,7 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_metadata() {
                 RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-explicit".to_string(),
+                    client_turn_id: None,
                     root_turn_id: Some("root-turn".to_string()),
                     trace_id: None,
                     started_at: Some(100),
@@ -4145,8 +4167,9 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_metadata() {
                 started_at: Some(100),
                 reason: TurnAbortReason::Interrupted,
                 error: None,
-            completed_at: None,
-            duration_ms: None,
+                completed_at: None,
+                duration_ms: None,
+                ..
             }), .. } if turn_id == "turn-explicit" && root_turn_id == "root-turn"
         )
     }));

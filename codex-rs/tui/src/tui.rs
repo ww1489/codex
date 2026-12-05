@@ -347,6 +347,8 @@ fn restore_common(
     handoff: TerminalHandoff,
 ) -> Result<()> {
     let mut first_error = ensure_virtual_terminal_processing().err();
+    #[cfg(unix)]
+    let mouse_was_active = ALTERNATE_SCREEN.is_mouse_active();
 
     let screen_result = match handoff {
         TerminalHandoff::KeepScreen if ALTERNATE_SCREEN.is_active() => {
@@ -368,7 +370,7 @@ fn restore_common(
     let _ = execute!(stdout(), DisableFocusChange);
     if let RawModeRestore::DrainAndDisable(_events) = raw_mode_restore {
         #[cfg(unix)]
-        if let Err(err) = _events.wait_for_exit_reports() {
+        if let Err(err) = _events.wait_for_exit_reports(mouse_was_active) {
             tracing::debug!(%err, "failed to drain outstanding terminal reports");
         }
         flush_terminal_input_buffer();
@@ -1693,6 +1695,10 @@ impl Tui {
         &mut self,
         request: Option<crate::pets::AmbientPetDraw>,
     ) -> std::result::Result<(), crate::pets::PetImageRenderError> {
+        // A missing request must still clear an image drawn before pets were disabled.
+        if request.is_none() && self.ambient_pet_image_state == Default::default() {
+            return Ok(());
+        }
         if let Err(err) = ensure_virtual_terminal_processing() {
             return Err(crate::pets::PetImageRenderError::Terminal(err));
         }

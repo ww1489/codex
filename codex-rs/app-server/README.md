@@ -449,8 +449,11 @@ Codex home must support compressed rollout files, including shared histories.
 
 `configRequirements/read` reports the effective `allow_local` requirement in
 `requirements.allowLocal`. Clients should use `true` when `requirements` is
-`null` or an older server omits the field. The server does not yet block local
-sessions when the value is `false`.
+`null` or an older server omits the field. When the value is `false`, Core
+refuses to initialize a session on this device, even with a remote executor.
+This blocks `thread/start` and `thread/resume` for unloaded threads. Clients
+can still display saved history with `thread/read` and `includeTurns: true`.
+The startup check does not revoke sessions that are already loaded.
 
 ## Model provider admission
 
@@ -676,7 +679,11 @@ server's startup attempt, even when notifications arrive together. It is null
 when there is no new measurement, including for reused connections, `starting`
 and `cancelled`. Older servers omit the field.
 
-# MCP server capabilities
+# MCP server status
+
+For HTTP servers, `mcpServerStatus/list` returns the full configured endpoint in
+`httpUrl` and its origin in `httpOrigin`. Both are null for stdio servers.
+Older servers may omit `httpUrl`.
 
 `mcpServerStatus/list` returns `serverCapabilities` for each initialized MCP server
 in both `full` and `toolsAndAuthOnly` detail modes, including thread-scoped reads.
@@ -1028,6 +1035,37 @@ workspace. Government workspaces require a separate sign-in.
 
 Use `modelProvider/list` with `{}` to list OpenAI and providers explicitly defined
 under `[model_providers.<id>]` in the effective configuration, including requirements.
+
+Admins can restrict inference by setting `allowed_model_providers` in
+`requirements.toml`. This example lets users choose between Company and OpenAI.
+
+```toml
+allowed_model_providers = ["company", "openai"]
+
+[model_providers.company]
+name = "Company"
+base_url = "https://company.example/v1"
+```
+
+The first ID is the default when nothing else selects a provider. An exact
+`model_provider` requirement pins one allowed ID. An empty list prevents strict
+startup and session creation. Omit the list to keep existing behavior.
+
+Only the built-in `openai` needs no managed definition. With a standalone
+`[config_server]`, deliver the list and definitions together. If you set the
+list locally, Codex needs the default definition before it can fetch policy.
+
+Local provider definitions and `openai_base_url` cannot redirect an allowed
+provider. For ChatGPT routing, put any custom `chatgpt_base_url` in requirements.
+Each provider keeps its own authentication settings.
+
+With a managed `[gateway]`, Codex always includes the enrolled gateway and uses it
+by default. An omitted or empty list allows only that gateway. To offer other
+routes, put their IDs and definitions in the gateway's managed requirements.
+An explicit MDM list takes precedence over the server list. Cloud `config.toml`
+can set a default among approved providers. A required `model_provider` pins one.
+Switching providers leaves policy retrieval on the enrolled gateway.
+
 Clients can filter the complete list by `settings.type === "customGateway"`.
 `defaultProviderId` reports the selected default even if it has no provider table.
 `canChangeDefault` accounts for required selection and higher-precedence overrides.

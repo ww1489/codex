@@ -27,6 +27,7 @@ use crate::attestation::AttestationProvider;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
 use crate::config::ManagedFeatures;
+use crate::context::AudioTranscriptProvider;
 use crate::context::ContextualUserFragment;
 use crate::context::DeveloperInstructions;
 use crate::context::GuardianPolicy;
@@ -253,6 +254,7 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::StreamOutput;
 
 pub(crate) mod async_compaction;
+mod audio_transcript_capture;
 pub(crate) mod file_audio;
 pub(crate) use file_audio::FileAudioDurations;
 
@@ -734,9 +736,14 @@ impl Session {
     }
 
     async fn initialize(args: SessionSpawnArgs) -> CodexResult<(Arc<Self>, SessionIo)> {
-        args.config
-            .config_layer_stack
-            .ensure_config_server_applied()?;
+        let layers = &args.config.config_layer_stack;
+        layers.ensure_config_server_applied()?;
+        // The policy applies to the device hosting Core, regardless of the executor.
+        if !layers.requirements().local_allowed() {
+            return Err(CodexErr::InvalidRequest(
+                "Local sessions are not allowed on this device.".to_string(),
+            ));
+        }
         args.config.validate_windows_mxc_requirement()?;
         let SessionSpawnArgs {
             attached_thread,
@@ -2836,6 +2843,7 @@ impl Session {
         let event = TurnStartedEvent {
             turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
+            client_turn_id: turn_context.client_turn_id.clone(),
             root_turn_id: Some(turn_context.root_turn_id()),
             trace_id: turn_context.trace_id.clone(),
             started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
@@ -4827,12 +4835,31 @@ impl Session {
                 session_telemetry.clone(),
             ));
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
+            extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
+            if turn_context.config.use_search_mcp == Some(true) {
+                extension_data.insert(codex_api::SearchMcpSettings {
+                    allowed_domains: turn_context
+                        .config
+                        .web_search_config
+                        .as_ref()
+                        .and_then(|search| search.filters.as_ref())
+                        .and_then(|filters| filters.allowed_domains.clone()),
+                    ephemeral: turn_context.config.ephemeral,
+                });
+            }
             extension_data.insert_arc(
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,
             );
+            if turn_context
+                .config
+                .features
+                .enabled(Feature::CompressSkillPaths)
+            {
+                extension_data.insert(codex_skills_extension::CompressSkillPaths);
+            }
             // Only skill discovery may use a turn's temporary file access. Plugin servers and
             // hooks use the session inventory because they can outlive the step.
             let turn_skill_discovery =
@@ -5360,7 +5387,7 @@ impl Session {
             let compacted_item = CompactedItem {
                 message: metadata.message,
                 replacement_history: Some(replacement_history),
-                guardian_history: state.history.guardian_history_checkpoint(),
+                guardian_history: guardian_checkpoint::guardian_history_checkpoint(&state),
                 retained_context: Some(state.history.retained_context().clone()),
                 mcp_resource_origins: self.services.mcp_runtime.resource_origin_checkpoint(),
                 window_number: Some(metadata.window_number),
@@ -5869,6 +5896,13 @@ impl Session {
     pub(crate) async fn advance_auto_compact_window(&self) -> (u64, AutoCompactWindowIds) {
         let mut state = self.state.lock().await;
         state.advance_auto_compact_window()
+    }
+
+    pub(crate) fn allows_auto_compaction(&self) -> bool {
+        self.services
+            .thread_extension_data
+            .get::<compact::AutoCompactionDisabled>()
+            .is_none()
     }
 
     pub(crate) async fn request_new_context_window(&self) {
@@ -6461,7 +6495,7 @@ impl Session {
                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
             )]);
         }
-        let (prepared_items, image_preparations) = self
+        let (mut prepared_items, image_preparations) = self
             .prepare_conversation_items_for_history(
                 turn_context,
                 model_info,
@@ -6479,18 +6513,39 @@ impl Session {
             &prepared_items,
             &user_image_content_indices,
         );
-        if let Err(error) = self
-            .record_prepared_items(
-                turn_context,
-                model_info,
-                prepared_items,
-                image_preparations,
-                realtime.as_ref().map(RealtimeRecord::Handoff),
-                (!input.is_empty())
-                    .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
-            )
-            .await
+        let capture_result = if let Some(user_envelope) = prepared_items.first_mut()
+            && user_envelope.item.file_audio_ids().next().is_some()
+            && let Some(provider) = self
+                .services
+                .thread_extension_data
+                .get::<AudioTranscriptProvider>()
         {
+            let rejected_file_ids = self.state.lock().await.history.rejected_audio_file_ids();
+            audio_transcript_capture::capture_user_audio(
+                provider.as_ref(),
+                user_envelope,
+                rejected_file_ids.as_ref(),
+            )
+            .map_err(std::io::Error::other)
+        } else {
+            Ok(())
+        };
+        let record_result = match capture_result {
+            Ok(()) => self
+                .record_prepared_items(
+                    turn_context,
+                    model_info,
+                    prepared_items,
+                    image_preparations,
+                    realtime.as_ref().map(RealtimeRecord::Handoff),
+                    (!input.is_empty())
+                        .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
+                )
+                .await
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = record_result {
             if let Some(prepared) = realtime {
                 self.reject_realtime_handoff(prepared.id).await;
             }

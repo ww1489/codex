@@ -33,6 +33,7 @@ use codex_otel::SessionTelemetry;
 use codex_otel::current_span_w3c_trace_context;
 use codex_protocol::RequestCountry;
 use codex_protocol::ThreadId;
+use codex_protocol::ToolName;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
@@ -185,6 +186,14 @@ impl ThreadConfigSnapshot {
     }
 
     pub fn sandbox_policy(&self) -> SandboxPolicy {
+        if let [environment] = self.environment_selections()
+            && environment.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID
+        {
+            return codex_protocol::permissions::remote_compatibility_sandbox_policy(
+                &self.permission_profile,
+                self.cwd().as_path(),
+            );
+        }
         codex_sandboxing::compatibility_sandbox_policy_for_permission_profile(
             &self.permission_profile,
             self.cwd().as_path(),
@@ -453,6 +462,12 @@ impl CodexThread {
         invocation: &crate::ToolInvocationContext,
     ) -> Result<crate::PreparedChildContext, crate::ThreadSpawnError> {
         crate::agent::host::prepare(self, invocation).await
+    }
+
+    /// The tool allowlist captured at startup, for hosts starting a child thread.
+    /// `None` leaves tool selection unrestricted by this policy. An empty list allows no tools.
+    pub fn allowed_tools(&self) -> Option<&[ToolName]> {
+        self.session.tool_policy.allowed_tools.as_deref()
     }
 
     /// Returns extension-owned data attached to this thread runtime.
@@ -1891,6 +1906,15 @@ impl CodexThread {
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<CallToolResult> {
         self.session.refresh_mcp_if_dirty().await;
+        if crate::search_mcp::can_route_to_web_run(
+            server,
+            tool,
+            meta.as_ref()
+                .and_then(serde_json::Value::as_object)
+                .and_then(crate::search_mcp::request_resource_uri),
+        ) {
+            crate::search_mcp::check_raw_web_run(&self.session).await?;
+        }
         self.session
             .services
             .mcp_runtime

@@ -5,6 +5,7 @@ use codex_guardian_context::ContextProfile;
 use codex_guardian_context::GuardianRootMessage;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::SectionInput;
 use codex_guardian_context::SelectedExecOutputPredicate;
 #[cfg(test)]
@@ -118,10 +119,8 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         .guardian_root_snapshot()
         .await?
         .and_then(|snapshot| snapshot.request_candidates);
-    let budgeting = parent_context.map_or_else(
-        || config.guardian_context_budgeting(),
-        |context| context.turn().config.guardian_context_budgeting(),
-    );
+    let budget_config = parent_context.map_or(&config, |context| &context.turn().config);
+    let budgeting = budget_config.guardian_context_budgeting();
     let retained_context = history
         .retained_context()
         .map(|context| budgeting.retained_message_view(context));
@@ -133,6 +132,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         &request,
         reasons.retry.or(reasons.approval),
         parent_context.and_then(|context| context.enclosing_invocation_id.as_deref()),
+        budget_config.guardian_sync_elastic_budget.as_ref(),
     )?;
     let permissions = super::permissions::for_request(&request, parent_context)?;
     let node_repl_snapshot = if node_repl_transcripts_enabled {
@@ -233,22 +233,31 @@ struct GuardianReviewHistory<'a> {
 }
 
 impl SectionHistory for GuardianReviewHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        self.history.audio_transcripts_for(item, metadata)
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
         self.retained_context
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         if self.use_parent_checkpoint && !self.history.uses_parent_context_for_review() {
             // The checkpoint replaces the legacy backup. Preserve the current
             // parent window without claiming complete legacy source metadata.
-            Box::new(self.history.items().map(|item| (item, None)))
+            Box::new(
+                self.history
+                    .items_with_metadata()
+                    .map(|(item, metadata)| (item, None, metadata)),
+            )
         } else {
             self.history.review_items_with_sources()
         }
@@ -277,18 +286,16 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     fn audio_transcripts_for<'a>(
         &'a self,
         item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
     ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
-        self.0.audio_transcripts_for(item)
+        self.0.audio_transcripts_for(item, metadata)
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         Box::new(
             self.0
                 .items_with_sources()
-                .filter(|(item, _)| !is_guardian_context_message(item)),
+                .filter(|(item, _, _)| !is_guardian_context_message(item)),
         )
     }
 
@@ -297,7 +304,7 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
     fn render_original_assistant(

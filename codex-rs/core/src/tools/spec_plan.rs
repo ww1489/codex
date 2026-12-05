@@ -4,6 +4,7 @@ use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::image_preparation::unified_image_budget_enabled;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::code_mode::code_mode_schema_options;
 use crate::tools::code_mode::execute_spec::create_code_mode_tool;
 use crate::tools::effective_tool_mode;
 use crate::tools::handlers::ApplyPatchHandler;
@@ -223,13 +224,15 @@ fn apply_mcp_tool_exposure_policy(
 ) {
     let mut omitted_exposures_by_tool = HashMap::new();
     let apps_config = apps_config_from_layer_stack(&turn_context.config.config_layer_stack);
+    let catalog = &mcp.config().mcp_server_catalog;
+    let strict = code_mode_only_strict_3p_tools(turn_context, model_info);
     for tool in mcp.tools() {
         let tool_name = tool.canonical_tool_name();
         // Disabled, denied, app-only and over-budget MCP tools are absent from this set.
         if !registered_mcp_tools.contains(&tool_name) {
             continue;
         }
-        let Some(server) = mcp.config().mcp_server_catalog.server(tool.server_key()) else {
+        let Some(server) = catalog.server(tool.server_key()) else {
             continue;
         };
         omitted_exposures_by_tool
@@ -241,7 +244,7 @@ fn apply_mcp_tool_exposure_policy(
                     .and_then(|id| apps_config.as_ref()?.apps.get(id))
                     .and_then(|app| app.omit_tools_from.as_deref())
                     .unwrap_or_default();
-                server
+                let mut omitted = server
                     .config()
                     .omit_tools_from
                     .as_deref()
@@ -249,7 +252,16 @@ fn apply_mcp_tool_exposure_policy(
                     .iter()
                     .chain(connector_omissions)
                     .copied()
-                    .collect::<ToolExposures>()
+                    .collect::<ToolExposures>();
+
+                if !strict
+                    && turn_context.config.use_search_mcp == Some(true)
+                    && crate::mcp_tool_exposure::is_search_web_run(tool, catalog)
+                    && !omitted.contains(ToolExposures::DIRECT)
+                {
+                    omitted.insert(ToolExposures::DEFERRED);
+                }
+                omitted
             });
     }
 
@@ -258,7 +270,7 @@ fn apply_mcp_tool_exposure_policy(
         let Some(omitted_exposures) = omitted_exposures_by_tool.get(&tool_name) else {
             continue;
         };
-        if code_mode_only_strict_3p_tools(turn_context, model_info) {
+        if strict {
             // Ignore MCP/app omit_tools_from; eligible tools must stay deferred in exec.
             // Log conflicts without adding a warning to the model's prompt.
             if omitted_exposures.intersects(ToolExposures::DEFERRED | ToolExposures::CODE_MODE) {
@@ -719,7 +731,7 @@ fn spec_for_model_request(
     {
         codex_tools::augment_tool_spec_for_code_mode(
             spec,
-            turn_context.config.code_mode.tool_input_schema_max_bytes,
+            code_mode_schema_options(&turn_context.config),
         )
     } else {
         spec
@@ -742,7 +754,8 @@ fn hosted_model_tool_specs(
         && registered_extension_tool_names.contains(&ToolName::namespaced("web", "run"));
     // `Some(Cached/Live/Disabled)` are the options for mode when standalone search is unavailable
     // and the provider supports hosted search. `None` prevents emitting a hosted search tool.
-    let web_search_mode = (!standalone_web_search_available
+    let web_search_mode = (turn_context.config.use_search_mcp != Some(true)
+        && !standalone_web_search_available
         && turn_context.provider.capabilities().web_search)
         .then_some(turn_context.config.web_search_mode.value());
     let web_search_config = web_search_mode
@@ -1053,15 +1066,14 @@ fn register_code_mode_executors(
         codex_code_mode::DeferredToolDiscovery::Catalog
     };
     let mut namespace_descriptions = code_mode_namespace_descriptions(&exec_prompt_tool_specs);
-    let code_mode_input_schema_max_bytes =
-        turn_context.config.code_mode.tool_input_schema_max_bytes;
+    let schema_options = code_mode_schema_options(&turn_context.config);
     let mut enabled_tools = collect_code_mode_exec_prompt_tool_definitions(
         exec_prompt_tool_specs.iter(),
-        code_mode_input_schema_max_bytes,
+        schema_options,
     );
     let deferred_tools = collect_code_mode_exec_prompt_tool_definitions(
         deferred_exec_prompt_tool_specs.iter().map(Arc::as_ref),
-        code_mode_input_schema_max_bytes,
+        schema_options,
     );
     let model_messages = ResolvedModelMessages::from_model(model_info);
     indirect_prefixes.apply_exec_prompt(&mut enabled_tools, &mut namespace_descriptions);
@@ -1078,7 +1090,10 @@ fn register_code_mode_executors(
         && features.enabled(Feature::IncrementalTools)
         && features.enabled(Feature::IncrementalExecTools)
         && tool_mode == ToolMode::CodeModeOnly;
-    let catalog_format = if features.enabled(Feature::CodeModeAllToolsSchema) {
+    let catalog_format = if model_info
+        .code_mode_all_tools_schema
+        .unwrap_or_else(|| features.enabled(Feature::CodeModeAllToolsSchema))
+    {
         codex_code_mode::ToolCatalogFormat::Structured
     } else {
         codex_code_mode::ToolCatalogFormat::Legacy
@@ -1094,6 +1109,7 @@ fn register_code_mode_executors(
             deferred_tool_discovery,
             incremental_exec_enabled,
             catalog_format,
+            schema_options.composition,
             model_messages.code_mode(),
         );
     let exec_definitions = incremental_exec_enabled.then(|| Arc::new(exec_definitions));
@@ -1435,7 +1451,9 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         registry.add(SleepHandler);
     }
 
-    if tool_suggest_enabled(turn_context)
+    // Exec cancels every elicitation, so it cannot fulfill plugin or connector install requests.
+    if turn_context.app_server_client_name.as_deref() != Some("codex_exec")
+        && tool_suggest_enabled(turn_context)
         && let Some(candidates) = context
             .tool_suggest_candidates
             .filter(|candidates| !candidates.tools.is_empty())
@@ -1721,7 +1739,8 @@ fn append_extension_tool_executors(
     executors: impl IntoIterator<Item = Arc<dyn ToolExecutor>>,
     registry: &mut ToolRegistry,
 ) -> Option<ToolName> {
-    let standalone_web_search_enabled = standalone_web_search_enabled(turn_context, model_info);
+    let standalone_web_search_enabled = turn_context.config.use_search_mcp != Some(true)
+        && standalone_web_search_enabled(turn_context, model_info);
     let web_search_mode_on = turn_context.config.web_search_mode.value() != WebSearchMode::Disabled;
     let mut standalone_web_search_tool = None;
 

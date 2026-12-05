@@ -27,6 +27,8 @@ use crate::tools::lifecycle::process_mcp_tool_result;
 use crate::tools::sandboxing::ApprovalAction;
 use crate::tools::sandboxing::ToolError;
 use crate::turn_metadata::ExecutionMetadata;
+use crate::turn_milestones::DirectToolStartCandidate;
+use anyhow::Context;
 use codex_analytics::AppInvocation;
 use codex_analytics::ElicitationType;
 use codex_analytics::InvocationType;
@@ -39,7 +41,9 @@ use codex_config::types::ApprovalsReviewer;
 use codex_connectors::AppToolPolicy;
 use codex_connectors::AppToolPolicyEvaluator;
 use codex_connectors::AppToolPolicyInput;
+use codex_extension_api::ExtensionData;
 use codex_extension_api::McpToolContext;
+use codex_extension_api::ToolLifecycleContributor;
 use codex_features::Feature;
 use codex_file_system::FileSystemSandboxContext;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
@@ -323,6 +327,7 @@ pub(crate) async fn handle_mcp_tool_call(
                 return handle_approved_mcp_tool_call(
                     &sess,
                     step_context.as_ref(),
+                    cancellation_token,
                     call_id,
                     originating_call.as_ref(),
                     invocation,
@@ -417,6 +422,7 @@ pub(crate) async fn handle_mcp_tool_call(
     handle_approved_mcp_tool_call(
         &sess,
         step_context.as_ref(),
+        cancellation_token,
         call_id,
         originating_call.as_ref(),
         invocation,
@@ -468,9 +474,7 @@ impl McpToolCallItemMetadata {
             mcp_app_ui: metadata.and_then(|metadata| metadata.mcp_app_ui.clone()),
             app_name: trusted_mcp_app_metadata.and_then(|metadata| metadata.connector_name.clone()),
             action_name: trusted_mcp_app_metadata
-                .and_then(|metadata| metadata.codex_apps_meta.as_ref())
-                .and_then(|meta| meta.get(MCP_TOOL_RESOURCE_URI_META_KEY))
-                .and_then(serde_json::Value::as_str)
+                .and_then(McpToolApprovalMetadata::apps_resource_uri)
                 .and_then(|resource_uri| resource_uri.trim_matches('/').rsplit('/').next())
                 .filter(|action_name| !action_name.is_empty())
                 .map(str::to_string),
@@ -489,6 +493,7 @@ impl McpToolCallItemMetadata {
 async fn handle_approved_mcp_tool_call(
     sess: &Arc<Session>,
     step_context: &StepContext,
+    cancellation_token: &CancellationToken,
     call_id: &ToolCallId,
     originating_call: Option<&ToolCallOrigin>,
     invocation: McpInvocation,
@@ -511,10 +516,18 @@ async fn handle_approved_mcp_tool_call(
     let mut tool_input = arguments_value
         .clone()
         .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
+    let is_host_owned_apps = prepared_call.is_host_owned_apps();
     let mut elicitation_type = None;
     let mut request_error_code = None;
     let mut request_rpc_error_code = None;
     let mut admission_error = None;
+    let is_direct_apps_call = is_host_owned_apps
+        && matches!(
+            source,
+            crate::tools::context::ToolCallSource::Direct
+                | crate::tools::context::ToolCallSource::DirectPlaintextMessage
+        );
+    let timing = &turn_context.turn_timing_state;
     let admit = || {
         // The actor or review requirements may have changed during argument preparation.
         approval_application.validate_grant(sess, turn_context)?;
@@ -526,6 +539,20 @@ async fn handle_approved_mcp_tool_call(
                 "aborted before MCP handoff: {reason}"
             )))
             .into());
+        }
+        if is_direct_apps_call
+            && timing.has_pending_direct_apps_tool_start()
+            && let Some(resource_uri) = metadata.apps_resource_uri()
+        {
+            timing.observe_direct_apps_tool_start(
+                DirectToolStartCandidate {
+                    thread_id: sess.thread_id,
+                    turn_id: &turn_context.sub_id,
+                    call_id: call_id.as_str(),
+                    resource_uri,
+                },
+                cancellation_token,
+            );
         }
         Ok(())
     };
@@ -551,6 +578,11 @@ async fn handle_approved_mcp_tool_call(
         let result = async {
             let result = prepared_call
                 .call_with_admission(/*requested_timeout*/ None, admit, || async {
+                    let needs_search_metadata = crate::search_mcp::admit_model_call(
+                        turn_context,
+                        prepared_call.tool_info(),
+                    )
+                    .inspect_err(|_| crate::search_mcp::record_execution_denied(sess))?;
                     if let McpToolApprovalApplication::Apply {
                         decision,
                         grant,
@@ -624,7 +656,7 @@ async fn handle_approved_mcp_tool_call(
                         &server,
                         call_id,
                         Some(metadata),
-                        prepared_call.is_host_owned_apps(),
+                        is_host_owned_apps,
                     );
                     if let Some(recipient) = sess
                         .services
@@ -676,7 +708,8 @@ async fn handle_approved_mcp_tool_call(
                         )
                         .await?;
                     }
-                    for contributor in sess.services.extensions.tool_lifecycle_contributors() {
+                    let contributors = sess.services.extensions.tool_lifecycle_contributors();
+                    for contributor in contributors {
                         if let Some((key, value)) = contributor.mcp_tool_request_meta(
                             &sess.services.thread_extension_data,
                             &turn_context.extension_data,
@@ -694,6 +727,16 @@ async fn handle_approved_mcp_tool_call(
                             );
                             meta.insert(key.to_owned(), value);
                         }
+                    }
+                    if needs_search_metadata {
+                        apply_mcp_tool_request_meta_entry(
+                            contributors,
+                            &step_context.extension_data,
+                            &mcp_tool,
+                            &mut request_meta,
+                            codex_api::SEARCH_MCP_CONTEXT_KEY,
+                        )
+                        .inspect_err(|_| crate::search_mcp::record_execution_denied(sess))?;
                     }
                     Ok((rewritten_arguments, request_meta))
                 })
@@ -1404,6 +1447,15 @@ pub(crate) struct McpToolApprovalMetadata {
     openai_file_input_optional_fields: Option<HashMap<String, Vec<String>>>,
 }
 
+impl McpToolApprovalMetadata {
+    fn apps_resource_uri(&self) -> Option<&str> {
+        self.codex_apps_meta
+            .as_ref()?
+            .get(MCP_TOOL_RESOURCE_URI_META_KEY)?
+            .as_str()
+    }
+}
+
 pub(crate) struct McpToolApprovalContext {
     pub(crate) invocation: Option<McpInvocation>,
     pub(crate) invocation_trace: Option<codex_otel::SpanLink>,
@@ -1566,6 +1618,65 @@ fn build_mcp_tool_call_request_meta(
     }
 
     (!request_meta.is_empty()).then_some(serde_json::Value::Object(request_meta))
+}
+
+/// Updates only the selected entry, keeping both layers in the format consumed by MCP servers.
+fn apply_mcp_tool_request_meta_entry(
+    contributors: &[Arc<dyn ToolLifecycleContributor>],
+    step_store: &ExtensionData,
+    mcp_tool: &McpToolContext,
+    request_meta: &mut Option<JsonValue>,
+    key: &str,
+) -> anyhow::Result<()> {
+    let meta = request_meta
+        .as_mut()
+        .and_then(JsonValue::as_object_mut)
+        .context("Missing MCP request metadata")?;
+    let outer_entry = meta.remove(key);
+    let turn = meta
+        .get_mut(crate::X_CODEX_TURN_METADATA_HEADER)
+        .and_then(JsonValue::as_object_mut)
+        .context("Missing MCP turn metadata")?;
+    let mut request = decode_mcp_metadata_object(turn.get("mcp_request_meta"))?;
+    anyhow::ensure!(
+        outer_entry.is_none() || !request.contains_key(key),
+        "Ambiguous MCP request metadata entry {key}"
+    );
+    let incoming = decode_mcp_metadata_object(request.get(key).or(outer_entry.as_ref()))?;
+    let mut entry = None;
+    for contributor in contributors {
+        if let Some(value) = contributor
+            .mcp_tool_request_meta_entry(step_store, mcp_tool, key, &incoming)
+            .map_err(anyhow::Error::msg)?
+        {
+            anyhow::ensure!(
+                entry.is_none(),
+                "Duplicate MCP metadata contribution for {key}"
+            );
+            entry = Some(value);
+        }
+    }
+    let entry = entry.with_context(|| format!("Missing MCP metadata contribution for {key}"))?;
+    request.insert(
+        key.into(),
+        JsonValue::String(serde_json::to_string(&entry)?),
+    );
+    turn.insert(
+        "mcp_request_meta".into(),
+        JsonValue::String(serde_json::to_string(&request)?),
+    );
+    Ok(())
+}
+
+fn decode_mcp_metadata_object(
+    value: Option<&JsonValue>,
+) -> anyhow::Result<serde_json::Map<String, JsonValue>> {
+    match value {
+        None => Ok(serde_json::Map::new()),
+        Some(JsonValue::Object(map)) => Ok(map.clone()),
+        Some(JsonValue::String(encoded)) => Ok(serde_json::from_str(encoded)?),
+        _ => anyhow::bail!("Invalid MCP request metadata object"),
+    }
 }
 
 /// Builds confirmation-policy metadata for eligible actor MCP calls.
