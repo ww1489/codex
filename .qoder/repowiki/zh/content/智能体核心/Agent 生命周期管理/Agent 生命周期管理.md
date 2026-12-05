@@ -18,6 +18,12 @@
 - [realtime_history/handoff.rs](file://codex-rs/core/src/realtime_history/handoff.rs)
 - [guardian/attached_review.rs](file://codex-rs/core/src/guardian/attached_review.rs)
 - [config/lib.rs](file://codex-rs/config/src/lib.rs)
+- [protocol/src/protocol.rs](file://codex-rs/protocol/src/protocol.rs)
+- [protocol/src/turn_input.rs](file://codex-rs/protocol/src/turn_input.rs)
+- [app-server/request_processors/turn_processor.rs](file://codex-rs/app-server/src/request_processors/turn_processor.rs)
+- [app-server/request_processors/daemon_snapshot.rs](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs)
+- [app-server/request_processors/daemon_continuation.rs](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs)
+- [app-server/tests/suite/v2/daemon_update_recovery.rs](file://codex-rs/app-server/tests/suite/v2/daemon_update_recovery.rs)
 </cite>
 
 ## 目录
@@ -44,9 +50,10 @@
 - Agent 与宿主环境的交互模式，包括消息传递、事件订阅、资源管理与驻留淘汰；
 - 多 Agent 架构下的父子关系、资源共享和通信协议；
 - Guardian 附属审查在请求审批时的上下文准备与调用；
-- 生命周期钩子与扩展点，以及最佳实践建议。
+- 生命周期钩子与扩展点，以及最佳实践建议；
+- 守护进程恢复期间未完成 Turn 的中断记录，以及 Turn 开始、完成与中止事件携带的可选 `client_turn_id` 回溯字段。
 
-本说明以 `codex-rs/core/src/agent` 为核心，结合新增的独立里程碑 crate `codex-rs/turn-milestones`、实时会话委托与附属审查的数据结构，同时保留对现有状态机、线程调度、驻留机制和配置系统的说明。
+本说明以 `codex-rs/core/src/agent` 为核心，结合新增的独立里程碑 crate `codex-rs/turn-milestones`、实时会话委托与附属审查的数据结构，同时保留对现有状态机、线程调度、驻留机制、配置系统和应用服务端恢复语义的说明。
 
 ## 项目结构
 Agent 子系统位于 `codex-rs/core/src/agent`，并与其他核心模块协作：
@@ -67,7 +74,10 @@ Agent 子系统位于 `codex-rs/core/src/agent`，并与其他核心模块协作
 除 Agent 本身外，本次新增文档能力还涉及：
 - `context/realtime_delegation.rs`：封装实时委托的结构化用户片段、转义、截断与来源标注；
 - `realtime_history/handoff.rs`：维护实时历史状态、话术封送、保留帧、预留/确认与回退；
-- `guardian/attached_review.rs`：保存附属审查器准备结果、授权修订、预评估和最终裁决调用。
+- `guardian/attached_review.rs`：保存附属审查器准备结果、授权修订、预评估和最终裁决调用；
+- `protocol/src/turn_input.rs` 中的 `TurnStartOptions.client_turn_id` 与 `TurnAttribution.client_turn_id`，作为可被持久化和恢复的客户端指定 turn ID；
+- `protocol/src/protocol.rs` 中 `TurnCompleteEvent`、`TurnStartedEvent` 与 `TurnAbortedEvent` 上的可选 `client_turn_id` 字段，使 Turn 生命周期事件能够反向关联调用方传入的 ID，且旧格式仍可反序列化；
+- `app-server/request_processors/turn_processor.rs`、`daemon_snapshot.rs`、`daemon_continuation.rs` 与相关测试，共同实现“关闭未完成 Turn 时写入 `TurnAbortedEvent.client_turn_id`”以及“从恢复快照重新提交 turn”的闭环。
 
 ```mermaid
 graph TB
@@ -98,6 +108,14 @@ graph TB
         ATTACHED["guardian/attached_review.rs"]
     end
 
+    subgraph "协议与恢复"
+        PTURNPROT["protocol/src/protocol.rs"]
+        PTURNINPUT["protocol/src/turn_input.rs"]
+        DSPROT["request_processors/daemon_snapshot.rs"]
+        DCORRECT["request_processors/daemon_continuation.rs"]
+        TURNPROC["request_processors/turn_processor.rs"]
+    end
+
     CFG["config/lib.rs<br/>配置类型与能力开关"]
 
     AM --> AT
@@ -117,6 +135,11 @@ graph TB
     ATTACHED --> AC
     CSPAWN --> CFG
     CRUNTIME --> CFG
+    PTURNINPUT --> PTURNPROT
+    TURNPROC --> PTURNPROT
+    TURNPROC --> PTURNINPUT
+    DSPROT --> PTURNPROT
+    DCORRECT --> PTURNPROT
 ```
 
 **图表来源**  
@@ -128,12 +151,18 @@ graph TB
 - [realtime_history/handoff.rs:1-543](file://codex-rs/core/src/realtime_history/handoff.rs#L1-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
 - [agent/control.rs:1-200](file://codex-rs/core/src/agent/control.rs#L1-L200)
+- [protocol/src/protocol.rs:2496-2505](file://codex-rs/protocol/src/protocol.rs#L2496-L2505)
+- [protocol/src/protocol.rs:2531-2539](file://codex-rs/protocol/src/protocol.rs#L2531-L2539)
+- [protocol/src/protocol.rs:4777-4785](file://codex-rs/protocol/src/protocol.rs#L4777-L4785)
+- [protocol/src/turn_input.rs:147-170](file://codex-rs/protocol/src/turn_input.rs#L147-L170)
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
 
 **章节来源**  
 - [agent/mod.rs:1-16](file://codex-rs/core/src/agent/mod.rs#L1-L16)
 
 ## 核心组件
-本节聚焦 Agent 生命周期相关的最关键抽象，并补充本次新增的里程碑观测、追踪、委托与附属审查组件。
+本节聚焦 Agent 生命周期相关的最关键抽象，并补充本次新增的里程碑观测、追踪、委托、附属审查以及 Turn 事件中的可选 `client_turn_id` 溯源字段。
 
 | 组件 | 职责 | 关键行为 |
 |---|---|---|
@@ -157,7 +186,10 @@ graph TB
 | `RealtimeDelegation` | 封装实时会话委托的用户片段 | 固定字节上限、转录转义、区间来源过滤、XML 序列化字段 |
 | `RealtimeHistoryState` / `PreparedRealtimeInput` | 维护实时历史状态与已准备的委托输入 | 恢复会话、封送话术、分配源事件、预留与确认 handoff |
 | `AttachedApproval` | 保存附属审查的准备结果与第一次授权 | 延迟预评估、重新保留、构建审阅轮次并最终执行裁决 |
-| `AgentStatus` 映射 | 根据事件推导 Agent 状态 | 从 TurnStarted/TurnComplete/TurnAborted/Error/ShutdownComplete 推导 |
+| `TurnStartOptions` | 新生成 turn 的行为选项 | 包含 `client_turn_id`、`turn_trigger`、`final_output_json_schema`、`service_tier`、`parent_turn_id`、`initiating_agent_path`、`root_turn_id` 等 |
+| `TurnAttribution` | 跨恢复、睡眠与 model-context 压缩保持的归属信息 | 携带 `turn_id`、可选 `client_turn_id`、`turn_trigger`、`parent_turn_id`、`initiating_agent_path`、`root_turn_id` |
+| `TurnCompleteEvent` / `TurnStartedEvent` / `TurnAbortedEvent` | 描述 turn 结束、开始、中止的外层事件 | 均含可选 `client_turn_id`，旧事件缺失该字段仍可反序列化 |
+| `InterruptedTurn` | 守护进程恢复快照中的未完成 turn | 携带 `turn_id`、`client_turn_id`、`output_schema`、`service_tier`、`cyber_access_program`、`local_environment` |
 
 **章节来源**  
 - [agent/types.rs:1-91](file://codex-rs/core/src/agent/types.rs#L1-L91)
@@ -169,15 +201,22 @@ graph TB
 - [context/realtime_delegation.rs:1-191](file://codex-rs/core/src/context/realtime_delegation.rs#L1-L191)
 - [realtime_history/handoff.rs:1-543](file://codex-rs/core/src/realtime_history/handoff.rs#L1-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
+- [protocol/src/turn_input.rs:147-170](file://codex-rs/protocol/src/turn_input.rs#L147-L170)
+- [protocol/src/turn_input.rs:285-320](file://codex-rs/protocol/src/turn_input.rs#L285-L320)
+- [protocol/src/protocol.rs:2496-2505](file://codex-rs/protocol/src/protocol.rs#L2496-L2505)
+- [protocol/src/protocol.rs:2531-2539](file://codex-rs/protocol/src/protocol.rs#L2531-L2539)
+- [protocol/src/protocol.rs:4777-4785](file://codex-rs/protocol/src/protocol.rs#L4777-L4785)
 
 ## 架构总览
-Agent 的生命周期由三层协作驱动，本轮更新进一步引入子代理回合遥测、Turn 关键里程碑观测、实时会话委托与附属审查四类增强：
+Agent 的生命周期由三层协作驱动，本轮更新进一步引入子代理回合遥测、Turn 关键里程碑观测、实时会话委托、附属审查，以及 Turn 事件与恢复流程中的 `client_turn_id` 溯源增强：
 1. 调用方通过 `AgentControl` 发起派生、恢复或消息；
 2. `LocalAgentControl` 与 `LocalAgentRuntime` 准备父子关系、历史、工具、权限、执行策略、实时历史、附属审查与 Milestone 注册；
 3. 子 Agent 创建过程中，`turn_metrics` 记录 native spawn 线程的回合开始与结束；
 4. Turn 阶段通过 `bind_milestone_watches` 把注册转移至当前 turn，随后由 `track_sampled_text`、`match_published_assistant_text`、工具派发等路径调用匹配逻辑；
 5. 真实输入经 `RealtimeHistoryState` 封送为委托文本，再通过 `FinishedRealtimeInput` 或手递过程写入历史；
-6. 需要批准的操作由 `AttachedApproval` 准备 reviewer、授权修订与评审轮次。
+6. 需要批准的操作由 `AttachedApproval` 准备 reviewer、授权修订与评审轮次；
+7. 调用方提交的 `TurnStartOptions.client_turn_id` 会进入 `TurnAttribution.client_turn_id`，并在 `TurnCompleteEvent`、`TurnStartedEvent`、`TurnAbortedEvent` 上作为可选字段返回；
+8. 守护进程恢复期间，若存在未完成 turn，会通过 `daemon_snapshot` 持久化快照，并通过 `daemon_continuation` 追加 `TurnAbortedEvent(client_turn_id)` 以关闭旧 turn，再启动恢复 continuation。
 
 ```mermaid
 sequenceDiagram
@@ -193,6 +232,9 @@ sequenceDiagram
     participant TurnTiming as "TurnTimingState"
     participant History as "RealtimeHistoryState"
     participant Review as "AttachedApproval"
+    participant DaemonSnapshot as "DaemonSnapshot"
+    participant DaemonContinuation as "DaemonContinuation"
+    participant Protocol as "TurnComplete/TurnAborted"
 
     Caller->>Control: "spawn/send/ensure_v2_agent_loaded"
     Control->>Runtime: "admit_start()"
@@ -214,16 +256,26 @@ sequenceDiagram
     Review->>Control: "attempt(prepare_verdict_turn)"
     Control-->>Caller: "GuardianReviewOutcome"
     Note over Control,Residency: "可选地记录遥测与通知"
+    DaemonSnapshot->>Thread: "list_thread_ids / interrupted_turn()"
+    Thread-->>DaemonSnapshot: "thread + InterruptedTurn"
+    DaemonSnapshot-->>DaemonContinuation: "saved(InterruptedTurn)"
+    DaemonContinuation->>Thread: "append_rollout_items(TurnAborted(client_turn_id))"
+    DaemonContinuation->>Thread: "continue_turn_if_idle(request)"
+    Thread-->>Protocol: "TurnComplete/TurnAborted 携带 client_turn_id"
 ```
 
 **图表来源**  
 - [agent/control.rs:1-200](file://codex-rs/core/src/agent/control.rs#L1-L200)
-- [agent/control/spawn.rs:600-972](file://codex-rs/core/src/agent/control/spawn.rs#L600-L972)
 - [agent/turn_metrics.rs:1-95](file://codex-rs/core/src/agent/turn_metrics.rs#L1-L95)
 - [turn-milestones/lib.rs:84-173](file://codex-rs/turn-milestones/src/lib.rs#L84-L173)
 - [core/turn_timing/milestones.rs:37-100](file://codex-rs/core/src/turn_timing/milestones.rs#L37-L100)
 - [realtime_history/handoff.rs:100-543](file://codex-rs/core/src/realtime_history/handoff.rs#L100-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
+- [protocol/src/protocol.rs:2496-2505](file://codex-rs/protocol/src/protocol.rs#L2496-L2505)
+- [protocol/src/protocol.rs:2531-2539](file://codex-rs/protocol/src/protocol.rs#L2531-L2539)
+- [protocol/src/protocol.rs:4777-4785](file://codex-rs/protocol/src/protocol.rs#L4777-L4785)
 
 ## 详细组件分析
 
@@ -452,6 +504,69 @@ sequenceDiagram
 - [agent_communication.rs:1-189](file://codex-rs/core/src/agent_communication.rs#L1-L189)
 - [agent/api.rs:1-200](file://codex-rs/core/src/agent/api.rs#L1-L200)
 
+### Turn 事件与 `client_turn_id` 溯源
+Turn 生命周期的三个顶层事件都增加了可选的 `client_turn_id` 字段：
+- `TurnStartedEvent.client_turn_id`；
+- `TurnCompleteEvent.client_turn_id`；
+- `TurnAbortedEvent.client_turn_id`。
+
+该字段的值来自调用方通过 `TurnStartOptions.client_turn_id` 提交的 opaque 客户端 ID。它会被记录进 `TurnAttribution.client_turn_id`，从而在恢复、sleep 与 model-context 压缩后仍然可追溯；恢复完成后，Turn 结束事件中也会回填该值。
+
+协议设计保留了向前兼容约定：
+- 字段均为 `Option<String>`；
+- JSON 序列时跳过 `None`；
+- 反序列化失败时允许旧事件缺少该字段，测试覆盖了不带 `client_turn_id` 的 `TurnComplete` 与 `TurnAborted` 仍能正确解析。
+
+```mermaid
+flowchart TD
+    StartOptions["TurnStartOptions<br/>.client_turn_id"] --> Attribution["TurnAttribution<br/>.client_turn_id"]
+    Attribution --> EventStart["TurnStartedEvent<br/>.client_turn_id"]
+    Attribution --> EventComplete["TurnCompleteEvent<br/>.client_turn_id"]
+    Attribution --> EventAborted["TurnAbortedEvent<br/>.client_turn_id"]
+    EventComplete --> ReverseLink["调用方可根据 client_turn_id 关联历史事件"]
+    EventAborted --> ReverseLink
+```
+
+**图表来源**  
+- [protocol/src/turn_input.rs:147-170](file://codex-rs/protocol/src/turn_input.rs#L147-L170)
+- [protocol/src/turn_input.rs:285-320](file://codex-rs/protocol/src/turn_input.rs#L285-L320)
+- [protocol/src/protocol.rs:2496-2505](file://codex-rs/protocol/src/protocol.rs#L2496-L2505)
+- [protocol/src/protocol.rs:2531-2539](file://codex-rs/protocol/src/protocol.rs#L2531-L2539)
+- [protocol/src/protocol.rs:4777-4785](file://codex-rs/protocol/src/protocol.rs#L4777-L4785)
+
+### 守护进程恢复期间的未完成 Turn 处理
+守护进程恢复流程通过两个文件协作：
+- `daemon_snapshot`：遍历管理器中的线程，跳过待卸载线程，筛选非 ephemeral、无 parent、且不属于非根 Agent 的线程；对每个线程先尝试持久化，再收集 `interrupted_turn()` 提供的 `(turn_id, options, environment)`；
+- `daemon_continuation`：恢复后的第一步是先检查 rollout history，找到最近的 `TurnStarted` 且与 `saved.turn_id` 一致，并确保其后没有出现同 turn 的 `TurnComplete` 或 `TurnAborted`；之后用 previous context 恢复 permission profile 和 local executor 选择，再以 daemon recovery 身份重新提交 continuation。
+
+关键行为：
+1. 快照阶段从 `options.client_turn_id` 取出 `client_turn_id`，放入 `InterruptedTurn.client_turn_id`；
+2. 恢复阶段先 `append_rollout_items` 追加 `TurnAborted { root_turn_id: None, turn_id: Some(saved.turn_id), client_turn_id: saved.client_turn_id, reason: TurnAbortReason::Interrupted }`；
+3. 只有历史与 policy 完全匹配、且环境选择为本地环境时才真正 `continue_turn_if_idle`；
+4. 提交成功后对外广播 “Resuming interrupted work”，失败或不符合条件时静默降级；
+5. 测试验证了正常重启、强制退出时 active turn 优先完成、recovered thread 再次 resume 时不会重复提交已完成/已中止 turn 的边界场景。
+
+```mermaid
+flowchart TD
+    List["列出所有线程"] --> Filter["跳过 pending_unloads<br/>过滤 non-root、non-ephemeral"]
+    Filter --> Persist["persist_thread(Standard)"]
+    Persist --> SaveSnapshot{"interrupted_turn()<br/>是否返回 (turn_id, options, env)？"}
+    SaveSnapshot -->|是| AddInterrupted["写入 snapshot.interrupted<br/>携带 client_turn_id/output_schema/service_tier/local_environment"]
+    SaveSnapshot -->|否| ContinueList["继续下一个线程"]
+    AddInterrupted --> Next(["返回 RecoverySnapshot"])
+    ContinueList --> Next
+```
+
+**图表来源**  
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
+- [app-server/tests/suite/v2/daemon_update_recovery.rs:1-200](file://codex-rs/app-server/tests/suite/v2/daemon_update_recovery.rs#L1-L200)
+
+**章节来源**  
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
+- [app-server/tests/suite/v2/daemon_update_recovery.rs:1-200](file://codex-rs/app-server/tests/suite/v2/daemon_update_recovery.rs#L1-L200)
+
 ### Agent 状态转换
 Agent 的状态由底层事件推导，主要状态包括：
 - 初始化中；
@@ -671,7 +786,9 @@ Agent 生命周期涉及的核心依赖包括：
   - `TurnCriticalPath`：上层绑定的 critical path 泛型参数；
   - `RealtimeDelegation`：将实时转录与输入格式化为稳定、可审计的用户片段；
   - `RealtimeHistoryState`：维护语音帧、utterance、handoff 预留与历史确认；
-  - `AttachedApproval`：连接权限准备、审查器准备与审核轮次执行。
+  - `AttachedApproval`：连接权限准备、审查器准备与审核轮次执行；
+  - `protocol::{TurnStartOptions, TurnAttribution, TurnStartedEvent, TurnCompleteEvent, TurnAbortedEvent}`：支撑可选 `client_turn_id` 的可恢复溯源；
+  - `app_server::request_processors::{daemon_snapshot, daemon_continuation}`：完成“快照保存 + 中止旧 turn + 重新启动”的完整恢复链路。
 
 ```mermaid
 graph TB
@@ -687,6 +804,9 @@ graph TB
     RTDel["RealtimeDelegation"] --> Hist["RealtimeHistoryState"]
     Hist --> Control
     Review["AttachedApproval"] --> Control
+    Proto["protocol/{turn_input, protocol}"] --> Control
+    DSnap["request_processors/daemon_snapshot"] --> Proto
+    DCont["request_processors/daemon_continuation"] --> Proto
 ```
 
 **图表来源**  
@@ -698,6 +818,10 @@ graph TB
 - [realtime_history/handoff.rs:1-543](file://codex-rs/core/src/realtime_history/handoff.rs#L1-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
 - [agent_communication.rs:1-189](file://codex-rs/core/src/agent_communication.rs#L1-L189)
+- [protocol/src/turn_input.rs:147-170](file://codex-rs/protocol/src/turn_input.rs#L147-L170)
+- [protocol/src/protocol.rs:2496-2505](file://codex-rs/protocol/src/protocol.rs#L2496-L2505)
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
 
 **章节来源**  
 - [agent/control.rs:1-200](file://codex-rs/core/src/agent/control.rs#L1-L200)
@@ -714,7 +838,11 @@ graph TB
   - 抢占只在第一个成功者处产生 `MilestoneObservation`，其余分支早期返回；
   - 文本采样通过 `SampledTextScope` 抑制重复 item 并支持重试时重置，降低无效候选统计成本；
 - 实时转录：待 transcript 保留大小受 64 KiB 限制，委派输入字段上限为 4 KiB，避免长时间会话无限增长；
-- 附属审查：首次预评估可复用，第二次 sample 可回收暂定拒绝，减少不必要重试成本。
+- 附属审查：首次预评估可复用，第二次 sample 可回收暂定拒绝，减少不必要重试成本；
+- 守护进程恢复开销：
+  - 快照遍历受 `pending_thread_unloads` 串行保护，避免与 unload 竞态；
+  - 仅在 `interrupted_turn()` 返回 true 时才写出 `InterruptedTurn`，无需持久化或恢复时无额外代价；
+  - 恢复延续前必须先追加 `TurnAborted`，避免旧 turn 同时处于活跃与已结束的不一致状态。
 
 **章节来源**  
 - [agent/control/runtime.rs:200-385](file://codex-rs/core/src/agent/control/runtime.rs#L200-L385)
@@ -725,6 +853,8 @@ graph TB
 - [core/turn_timing/milestones.rs:100-279](file://codex-rs/core/src/turn_timing/milestones.rs#L100-L279)
 - [context/realtime_delegation.rs:40-191](file://codex-rs/core/src/context/realtime_delegation.rs#L40-L191)
 - [realtime_history/handoff.rs:300-543](file://codex-rs/core/src/realtime_history/handoff.rs#L300-L543)
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
 
 ## 故障排查指南
 常见问题与定位建议：
@@ -741,7 +871,12 @@ graph TB
   - 注意 `try_claim()` 的独占语义：第二个匹配者会拿到 false，而不是 panic；
 - 实时转录重复或缺失：检查是否先 `consume_recorded_chunk()` 消费了已封缄帧；注意 V3 utterance 按位置而非文本匹配；
 - handoff 反复出现或丢失：检查是否先 `reserve_handoff()`，再 `bind_handoff_to_turn()`，最后在 `finish_handoff()` 确认；
-- 附属审查超时或被撤销：关注 `ReviewDeadline`、`CancellationToken`、`authorization.invalidation` 与最终裁决结果。
+- 附属审查超时或被撤销：关注 `ReviewDeadline`、`CancellationToken`、`authorization.invalidation` 与最终裁决结果；
+- `client_turn_id` 关联失败：
+  - 检查调用方提交的 `TurnStartOptions.client_turn_id` 是否为空；
+  - 注意 `TurnCompleteEvent.client_turn_id`、`TurnStartedEvent.client_turn_id`、`TurnAbortedEvent.client_turn_id` 都是可选字段，旧事件可能没有该字段；
+  - 守护进程恢复场景中，只有通过 `daemon_snapshot` 选出并可持久化、且 `interrupted_turn()` 非空的线程，才能在 `TurnAborted` 中写入 `client_turn_id`；
+  - 若恢复 continuation 的 policy 或 environment 不匹配，会继续直接放弃，而不会改写 `client_turn_id`。
 
 **章节来源**  
 - [agent/control/spawn.rs:600-972](file://codex-rs/core/src/agent/control/spawn.rs#L600-L972)
@@ -752,6 +887,9 @@ graph TB
 - [core/turn_timing/milestones.rs:60-279](file://codex-rs/core/src/turn_timing/milestones.rs#L60-L279)
 - [realtime_history/handoff.rs:300-543](file://codex-rs/core/src/realtime_history/handoff.rs#L300-L543)
 - [guardian/attached_review.rs:1-238](file://codex-rs/core/src/guardian/attached_review.rs#L1-L238)
+- [protocol/src/protocol.rs:6711-6743](file://codex-rs/protocol/src/protocol.rs#L6711-L6743)
+- [app-server/request_processors/daemon_snapshot.rs:1-57](file://codex-rs/app-server/src/request_processors/daemon_snapshot.rs#L1-L57)
+- [app-server/request_processors/daemon_continuation.rs:1-145](file://codex-rs/app-server/src/request_processors/daemon_continuation.rs#L1-L145)
 
 ## 结论
 Agent 生命周期管理在 Codex Core 中通过清晰的接口契约、严格的父子关系与权限继承、以及 V2 驻留机制实现高内聚、可扩展的设计。本轮更新进一步增强了四处关键能力：
@@ -759,9 +897,10 @@ Agent 生命周期管理在 Codex Core 中通过清晰的接口契约、严格�
 - `codex-turn-milestones` 提供了轻量、线程安全、与 turn 主路径解耦的里程碑候选匹配与一次性观测投递；
 - `core/src/turn_timing/milestones.rs` 把里程碑 API 绑定到 turn profile state，完成候选捕获、采样文本关联和 `MilestoneObservation<TurnCriticalPath>` 的临界路径报告；
 - `context/realtime_delegation.rs` 与 `realtime_history/handoff.rs` 将实时转录转化为可追溯、可截断、可确认的委托输入；
-- `guardian/attached_review.rs` 将附属审查器的准备、授权失效检测与最终裁决整合进 Agent 的执行路径。
+- `guardian/attached_review.rs` 将附属审查器的准备、授权失效检测与最终裁决整合进 Agent 的执行路径；
+- 协议与应用服务端协作将 `client_turn_id` 从 `TurnStartOptions` 贯穿至 `TurnStartedEvent`、`TurnCompleteEvent` 和 `TurnAbortedEvent`，并通过 `daemon_snapshot` 与 `daemon_continuation` 在恢复时写出中止事件，形成完整的可回溯闭环。
 
-这些能力共同完善了从 Agent 创建、执行、可观测性到会话与审查闭环的全生命周期说明。
+这些能力共同完善了从 Agent 创建、执行、可观测性到会话与审查，再到守护进程恢复与事件溯源的全生命周期说明。
 
 ## 附录：配置参考
 Agent 的配置来源于 `config` 层，关键维度包括：
@@ -772,7 +911,9 @@ Agent 的配置来源于 `config` 层，关键维度包括：
 - 功能开关：多 Agent V2、动态工具、Web Search 模式、浏览器使用要求等；
 - 其他：Hook 配置、Skills 配置、OTel 配置、TUI 渲染设置等。
 
-这些配置在 Agent 派生、恢复、fork、权限交叉、附属审查、实时会话以及里程碑观测的 turn context 中均被严格应用，以确保子 Agent 的行为符合安全策略与业务需求。
+这些配置在 Agent 派生、恢复、fork、权限交叉、附属审查、实时会话以及里程碑观测的 turn context 中均被严格应用；此外，调用方可通过 `TurnStartOptions` 注入 `client_turn_id`、`turn_trigger`、`final_output_json_schema`、`service_tier`、`direct_only_tool_namespaces`、`prompt_cache_ttl`、`parent_turn_id`、`initiating_agent_path` 与 `root_turn_id` 等 turn 级选项，用于下游事件、审计、结构化输出策略和因果链路标注。
 
 **章节来源**  
 - [config/lib.rs:1-252](file://codex-rs/config/src/lib.rs#L1-L252)
+- [protocol/src/turn_input.rs:147-170](file://codex-rs/protocol/src/turn_input.rs#L147-L170)
+- [protocol/src/turn_input.rs:285-320](file://codex-rs/protocol/src/turn_input.rs#L285-L320)

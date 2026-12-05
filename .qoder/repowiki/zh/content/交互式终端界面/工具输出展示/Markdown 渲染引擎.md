@@ -1,7 +1,7 @@
 # Markdown 渲染引擎
 
 <cite>
-**本文引用的文件**   
+**本文引用的文件**
 - [markdown.rs](file://codex-rs/tui/src/markdown.rs)
 - [markdown_render.rs](file://codex-rs/tui/src/markdown_render.rs)
 - [preferences.rs](file://codex-rs/tui/src/markdown_render/preferences.rs)

@@ -2,21 +2,14 @@
 
 <cite>
 **本文引用的文件**   
-- [codex-api/realtime_websocket/mod.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/mod.rs)
-- [codex-api/realtime_websocket/protocol.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol.rs)
-- [codex-api/realtime_websocket/protocol_common.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_common.rs)
-- [codex-api/realtime_websocket/protocol_v1.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_v1.rs)
-- [codex-api/realtime_websocket/protocol_frameless_bidi.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs)
-- [codex-api/realtime_websocket/methods.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs)
-- [codex-api/realtime_websocket/methods_v1.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v1.rs)
-- [codex-api/realtime_websocket/methods_v2.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v2.rs)
-- [codex-api/realtime_websocket/methods_frameless_bidi.rs](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_frameless_bidi.rs)
-- [websocket-auth/lib.rs](file://codex-rs/websocket-auth/src/lib.rs)
-- [websocket-client/lib.rs](file://codex-rs/websocket-client/src/lib.rs)
-- [exec-server-protocol/capabilities.rs](file://codex-rs/exec-server-protocol/src/capabilities.rs)
-- [exec-server/client_refresh.rs](file://codex-rs/exec-server/src/client_refresh.rs)
-- [exec-server/discoverV2/capability_manager.rs](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs)
-- [exec-server/discoverV2/tests/capability_watchers_tests.rs](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs)
+- [codex-rs/websocket-client/src/lib.rs](file://codex-rs/websocket-client/src/lib.rs)
+- [codex-rs/otel-trace-websocket/src/lib.rs](file://codex-rs/otel-trace-websocket/src/lib.rs)
+- [codex-rs/exec-server-protocol/src/capabilities.rs](file://codex-rs/exec-server-protocol/src/capabilities.rs)
+- [codex-rs/exec-server/src/client_refresh.rs](file://codex-rs/exec-server/src/client_refresh.rs)
+- [codex-rs/exec-server/src/discoverV2/capability_manager.rs](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs)
+- [codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs)
 </cite>
 
 ## 目录
@@ -26,12 +19,13 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [能力发现与执行器刷新](#能力发现与执行器刷新)
-7. [依赖关系分析](#依赖关系分析)
-8. [性能与连接保活](#性能与连接保活)
-9. [故障排查指南](#故障排查指南)
-10. [结论](#结论)
-11. [附录：消息类型与连接示例](#附录消息类型与连接示例)
+6. [线程会话搜索后端实验字段](#线程会话搜索后端实验字段)
+7. [能力发现与执行器刷新](#能力发现与执行器刷新)
+8. [依赖关系分析](#依赖关系分析)
+9. [性能与连接保活](#性能与连接保活)
+10. [故障排查指南](#故障排查指南)
+11. [结论](#结论)
+12. [附录：消息类型与连接示例](#附录消息类型与连接示例)
 
 ## 引言
 
@@ -43,6 +37,7 @@
 - 说明会话状态更新、工具执行进度和模型响应流式传输等实时数据推送实现。
 - 给出客户端连接管理最佳实践、错误处理和异常恢复建议。
 - 提供具体连接流程和消息处理路径，便于在应用层实现对接。
+- 补充线程会话参数中用于显式选择 MCP 搜索后端的实验性 `useSearchMcp` 字段语义。
 - 补充 exec-server 能力发现 `capabilities/discoverV2`、`DiscoverV2CapabilitiesRequest` / `ExecutorCapabilityDiscoveryV2Snapshot` 以及相关缓存失效与刷新通道。
 
 Codex 的实时 WebSocket 能力集中在 `codex-api` 模块中，通过多种协议版本（V1、无帧双向 Frameless Bidi、Realtime V2）统一封装为内部事件；底层连接由 `websocket-client` 提供代理、TLS 和策略感知能力；服务端升级前的鉴权则由 `websocket-auth` 提供可配置策略。
@@ -58,13 +53,16 @@ Codex 的实时 WebSocket 能力集中在 `codex-api` 模块中，通过多种�
 | `codex-api/realtime_websocket` | 实时会话 API、协议解析、出站消息构造、事件轮询、音频帧发送、重连逻辑 | `mod.rs`、`protocol.rs`、`protocol_v1.rs`、`protocol_frameless_bidi.rs`、`methods.rs`、`methods_v1.rs`、`methods_v2.rs`、`methods_frameless_bidi.rs` |
 | `websocket-client` | 基于代理策略、Cookie 和 TLS 的 WebSocket 连接抽象 | `lib.rs` |
 | `websocket-auth` | WebSocket 升级前鉴权策略、能力令牌与签名 Bearer Token 校验 | `lib.rs` |
+| `app-server-protocol/v2/thread.rs` | `thread/start`、`thread/resume`、`thread/fork` 等线程协议的参数结构体及实验性字段 | `thread.rs` |
+| `app-server-protocol/v2/realtime.rs` | 线程作用域实时项、转录角色、会话结果和帧通道定义 | `realtime.rs` |
 | `exec-server` / `exec-server-protocol` | 能力发现方法、执行器能力快照、仓库定位缓存与 watcher 失效 | `client_refresh.rs`、`discoverV2/capability_manager.rs`、`src/capabilities.rs` |
 
 ```mermaid
 graph TB
     Client["Codex 调用方<br/>或 TUI 应用"] --> RealtimeClient["RealtimeWebsocketClient<br/>实时会话客户端"]
     Client --> ExecRefresh["ExecServer 连接刷新<br/>client_refresh.rs"]
-    RealtimeClient --> Methods["Methods 层<br/>消息编码与事件消费"]
+    ThreadParams["thread/start resume fork<br/>ThreadStartParams 等"] --> Methods["Methods 层<br/>消息编码与事件消费"]
+    RealtimeClient --> Methods
     Methods --> Protocol["协议解析器<br/>V1 / Frameless Bidi / V2"]
     Methods --> WsStream["WsStream<br/>WebSocket 读写通道"]
     WsStream --> WsConn["WebSocketConnection<br/>网络策略包装"]
@@ -74,20 +72,96 @@ graph TB
     Refresh["connection refresh 通道"] --> ExecRefresh
     ExecRefresh --> Discovery["capabilities/discoverV2"]
     Discovery --> CapManager["CapabilityManager<br/>能力库存与 watcher 失效"]
+    RealtimeItems["ThreadRealtimeItem<br/>实时事件持久化形状"] --> Protocol
 ```
 
 **图表来源**   
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
-- [codex-api/realtime_websocket/protocol.rs:1-40](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol.rs#L1-L40)
-- [websocket-client/lib.rs:1-80](file://codex-rs/websocket-client/src/lib.rs#L1-L80)
-- [websocket-auth/lib.rs:1-60](file://codex-rs/websocket-auth/src/lib.rs#L1-L60)
-- [exec-server/client_refresh.rs:1-60](file://codex-rs/exec-server/src/client_refresh.rs#L1-L60)
-- [exec-server/discoverV2/capability_manager.rs:1-60](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L60)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-120](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L120)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
+- [codex-rs/exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
 
 **章节来源**   
-- [codex-api/realtime_websocket/mod.rs:1-22](file://codex-rs/codex-api/src/endpoint/realtime_websocket/mod.rs#L1-L22)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-240](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L240)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
+- [codex-rs/websocket-client/src/lib.rs:1-200](file://codex-rs/websocket-client/src/lib.rs#L1-L200)
 
 ## 核心组件
+
+### 线程启动与恢复参数
+
+`ThreadStartParams` 是线程会话创建的主要输入结构。除常用模型、提供商、会话模式和权限设置之外，它现在还包含一个用于选择搜索后端的实验性布尔字段：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `use_search_mcp` | `Option<bool>` | 为 `true` 时选择 Search MCP；为 `false` 时选择原生 web 搜索；省略时使用既有路由逻辑。 |
+| `model` | `Option<String>` | 可选模型名。 |
+| `model_provider` | `Option<String>` | 可选模型提供商。 |
+| `allow_provider_model_fallback` | `bool` | 允许拥有权威静态模型目录的提供商以默认模型替换不可用模型。 |
+| `service_tier` | `Option<Option<String>>` | 双层可选的服务等级，保留空值以表达“未显式设置”。 |
+| `cwd` | `Option<String>` | 工作目录。 |
+| `runtime_workspace_roots` | `Option<Vec<LegacyAppPathString>>` | 运行时工作区根路径。 |
+| `approval_policy` | `Option<AskForApproval>` | 审批策略。 |
+| `approvals_reviewer` | `Option<ApprovalsReviewer>` | 审批请求的处理者。 |
+| `sandbox` | `Option<SandboxMode>` | 沙箱模式。 |
+| `permissions` | `Option<String>` | 命名权限档案 ID。 |
+| `config` | `Option<HashMap<String, JsonValue>>` | 自定义配置。 |
+| `service_name` | `Option<String>` | 服务名称。 |
+| `base_instructions` | `Option<String>` | 基础指令。 |
+| `developer_instructions` | `Option<String>` | 开发者指令。 |
+| `personality` | `Option<Personality>` | 已弃用风格字段。 |
+| `multi_agent_mode` | `Option<MultiAgentMode>` | 实验性多智能体模式。 |
+| `ephemeral` | `Option<bool>` | 临时线程标志。 |
+| `history_mode` | `Option<ThreadHistoryMode>` | 历史持久化契约。 |
+| `session_start_source` | `Option<ThreadStartSource>` | 会话启动来源。 |
+| `thread_source` | `Option<ThreadSource>` | 分析源分类。 |
+| `project_id` | `Option<String>` | 实验性项目标识。 |
+| `daybreak_enabled` | `Option<bool>` | 初始 Daybreak 选择。 |
+| `daybreak_program_propagation_enrolled` | `Option<bool>` | Daybreak 传播注册标志。 |
+| `environments` | `Option<Vec<TurnEnvironmentParams>>` | 线程粘性环境。 |
+| `dynamic_tools` | `Option<Vec<DynamicToolSpec>>` | 动态工具规范。 |
+| `selected_capability_roots` | `Option<Vec<SelectedCapabilityRoot>>` | 平台选定的能力根。 |
+| `mock_experimental_field` | `Option<String>` | 测试专用实验字段。 |
+| `experimental_raw_events` | `bool` | 是否输出原始 Responses API 事件。 |
+
+该字段被标注为 `#[experimental("thread/start.useSearchMcp")]`，并通过 TypeScript schema 导出为 `optional = nullable`，即客户端可以显式传入 `null` 或跳过字段以触发默认路由行为。
+
+`ThreadResumeParams` 和 `ThreadForkParams` 也各自持有一个同名的 `use_search_mcp: Option<bool>` 字段，并在相应位置标注 `thread/resume.useSearchMcp` 与 `thread/fork.useSearchMcp`。这三个结构体的共同点是：
+
+1. 字段类型为 `Option<bool>`，不强制请求方必须指定。
+2. 字段注释说明 `true` 选择 Search MCP，`false` 选择原生 web 搜索，省略沿用既有路由。
+3. 字段被声明为实验性接口。
+4. 它们都参与同一个主题域的搜索结果选择流程，但当前协议快照中的公开定义只保留字段声明和实验性注解。
+
+因此，在文档层面应当把 `use_search_mcp` 描述为“请求级别的搜索后端显式选择开关”，而不是“对后续所有 turn 永久关闭 web 搜索的长期策略开关”。如果上层需要在某次模型调用级别携带 effective 搜索模式、域名限制与会话持久化策略，应明确这些属于协议后续扩展范围或执行阶段上下文；当前可见协议形态仅体现请求级布尔字段。
+
+**章节来源**   
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:380-395](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L380-L395)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:580-595](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L580-L595)
+
+### 线程实时项形状
+
+`ThreadRealtimeItem` 表示线程作用域内具有唯一会话标识的实时项，适合保存语音通话、转录片段、工作推进或会话生命周期事件。其内容体使用标签枚举区分会话开始、帧载荷、转录段、BEM 项推广、会话关闭和输入保存等场景。
+
+| 内容变体 | 用途 |
+|---|---|
+| `RealtimeSessionStarted` | 记录实时会话开始。 |
+| `Frame { channels }` | 携带语音转录等帧载荷。 |
+| `TranscriptSegment` | 用户或助手转录文本段。 |
+| `BemItemPromoted` | 把某个已有 agent 项提升到实时对话时间轴。 |
+| `RealtimeSessionClosed { outcome }` | 记录会话结束原因。 |
+| `TurnInputAccepted` | 记录交接模式下接受的输入。 |
+| `SessionInputSaved` | 记录会话输入保存原因及关联事件 ID。 |
+
+帧通道目前要求存在 `voice_transcript`，其中包含转录角色和纯文本内容。这保证实时读取端能够稳定取出语音转文字增量，而不需要针对 `Frame` 变体做特殊空分支处理。
+
+`From<CoreRealtimeItem>` 的实现会把现有 live timeline 的 `Frame` 转换回 `TranscriptSegment`，这样旧格式仍可被 `ThreadRealtimeItem` 消费。不过这个转换会丢弃通道结构，仅保留转录文本和角色，因此不能用于完整帧元数据重建。
+
+**章节来源**   
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-160](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L160)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:240-330](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L240-L330)
 
 ### 实时会话客户端
 
@@ -108,7 +182,7 @@ graph TB
 | `connect_existing_call_sideband` | 附加到尚未完全激活的通话 | 遇到 404 时按固定延迟重试，直到非 404 或非策略拒绝 |
 
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ### 协议解析器
 
@@ -118,15 +192,12 @@ graph TB
 |---|---|---|
 | `V1` | 早期实时协议 | `session.updated`、`conversation.output_audio.delta`、`response.output_text.delta`、`error` |
 | `FramelessBidi` | 无帧双向协议 | `session.started`、`output_audio.delta`、`input_transcript.added`、`turn.done`、`delegation.created` |
-| `RealtimeV2` | 新版实时协议 | 由 `protocol_v2.rs` 解析（本仓库快照未展开其内容） |
+| `RealtimeV2` | 新版实时协议 | 由 `protocol_v2.rs` 解析 |
 
 所有文本消息都会先被解析为 JSON，再根据 `type` 字段路由到具体解析函数；未知事件会被记录日志并忽略。
 
 **章节来源**   
-- [codex-api/realtime_websocket/protocol.rs:1-40](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol.rs#L1-L40)
-- [codex-api/realtime_websocket/protocol_common.rs:1-83](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_common.rs#L1-L83)
-- [codex-api/realtime_websocket/protocol_v1.rs:1-99](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_v1.rs#L1-L99)
-- [codex-api/realtime_websocket/protocol_frameless_bidi.rs:1-99](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs#L1-L99)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
 
 ### WebSocket 连接抽象
 
@@ -141,8 +212,7 @@ graph TB
 `WebSocketConnection` 实现异步流和写入接口，同时受网络许可策略约束：如果策略被撤销，读或写会立即转为权限拒绝错误。
 
 **章节来源**   
-- [websocket-client/lib.rs:1-120](file://codex-rs/websocket-client/src/lib.rs#L1-L120)
-- [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ### WebSocket 鉴权策略
 
@@ -158,44 +228,44 @@ graph TB
 注意：该鉴权发生在 WebSocket 升级阶段，不负责对已建立连接做后续吊销检查。
 
 **章节来源**   
-- [websocket-auth/lib.rs:1-60](file://codex-rs/websocket-auth/src/lib.rs#L1-L60)
-- [websocket-auth/lib.rs:200-360](file://codex-rs/websocket-auth/src/lib.rs#L200-L360)
-- [websocket-auth/lib.rs:360-479](file://codex-rs/websocket-auth/src/lib.rs#L360-L479)
+- [codex-rs/websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
 
 ## 架构总览
 
 Codex 的实时通信流程可以概括为：应用调用 `RealtimeWebsocketClient` → 构建请求和头部 → 通过 `WebSocketConnector` 建立 WebSocket → 通过 `WsStream` 转发文本和二进制帧 → 通过协议解析器转换为 `RealtimeEvent` → 应用层消费事件。
+
+`thread/start`、`thread/resume` 和 `thread/fork` 的搜索后端选择是一个位于线程协议层的请求级选项。它不修改 WebSocket 本身的数据传输格式，但会影响后端如何准备搜索工具、模型推理工具链和对应的 Search MCP 集成。随后到达应用端的实时事件仍然遵循既有的 V1、Frameless Bidi 或 V2 事件通道；若事件中出现线程实时代码页，可以使用 `ThreadRealtimeItem` 的标准化结构持久化。
 
 exec-server 能力发现则是一个独立请求通道：上层通过 `client_refresh.rs` 暴露的 capabilities 查询预取能力，exec-server 侧使用 `discoverV2/capability_manager.rs` 维护全局仓库位置和每个沙箱上下文的发现快照，并由文件 watcher 标记脏位后刷新。
 
 ```mermaid
 sequenceDiagram
     participant App as "应用"
-    participant Client as "RealtimeWebsocketClient"
+    participant ThreadApi as "thread/start or thread/resume"
+    participant Session as "实时会话客户端"
     participant WsStream as "WsStream"
     participant Conn as "WebSocketConnection"
     participant Net as "WebSocketConnector"
     participant Server as "后端实时服务"
 
-    App->>Client: "创建会话配置并调用 connect"
-    Client->>Client: "构建 WebSocket URL 和请求头"
-    Client->>Net: "建立 WebSocket 连接"
+    App->>ThreadApi: "提交 include use_search_mcp 的线程参数"
+    ThreadApi-->>App: "返回 thread/start response"
+    App->>Session: "创建会话配置并调用 connect"
+    Session->>Session: "构建 WebSocket URL 和请求头"
+    Session->>Net: "建立 WebSocket 连接"
     Net-->>Server: "HTTP 升级请求"
     Server-->>Net: "升级成功或鉴权失败"
-    Net-->>Client: "返回连接对象"
-    Client->>Conn: "封装为 WebSocketConnection"
-    Client->>WsStream: "启动事件循环"
-    App->>Client: "发送音频帧或控制消息"
-    Client->>WsStream: "写入 Text 帧"
+    Net-->>Session: "返回连接对象"
+    Session->>Conn: "封装为 WebSocketConnection"
+    Session->>WsStream: "启动事件循环"
     Server-->>WsStream: "事件帧"
-    WsStream-->>Client: "Text/Binary/Ping/Pong/Close"
-    Client->>App: "next_event() 返回 RealtimeEvent"
+    WsStream-->>Session: "Text / Binary / Ping / Pong / Close"
+    Session->>App: "next_event() 返回 RealtimeEvent"
 ```
 
 **图表来源**   
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
-- [codex-api/realtime_websocket/methods.rs:263-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L263-L318)
-- [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ## 详细组件分析
 
@@ -245,15 +315,10 @@ flowchart TD
 ```
 
 **图表来源**   
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
-- [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
-- [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 **章节来源**   
-- [codex-api/realtime_websocket/protocol.rs:1-40](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol.rs#L1-L40)
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
-- [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
-- [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ### 消息订阅与发布模式
 
@@ -285,7 +350,7 @@ flowchart TD
 ```
 
 **图表来源**   
-- [codex-api/realtime_websocket/methods.rs:530-760](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L530-L760)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 #### 出站消息
 
@@ -310,11 +375,7 @@ flowchart TD
 | Frameless Bidi | `methods_frameless_bidi.rs` |
 
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:499-566](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L499-L566)
-- [codex-api/realtime_websocket/protocol.rs:40-200](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol.rs#L40-L200)
-- [codex-api/realtime_websocket/methods_v1.rs:1-83](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v1.rs#L1-L83)
-- [codex-api/realtime_websocket/methods_v2.rs:1-180](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v2.rs#L1-L180)
-- [codex-api/realtime_websocket/methods_frameless_bidi.rs:1-129](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_frameless_bidi.rs#L1-L129)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ### 心跳机制与连接保活
 
@@ -327,7 +388,7 @@ WebSocket 底层协议本身支持 Ping/Pong。Codex 的 `WsStream` 实现了自
 因此，心跳保活主要由 WebSocket 层和底层网络栈负责；Codex 没有在应用层额外实现定时心跳。
 
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:150-210](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L150-L210)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ### 断线重连策略
 
@@ -355,11 +416,10 @@ flowchart TD
 ```
 
 **图表来源**   
-- [codex-api/realtime_websocket/methods.rs:1006-1042](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L1006-L1042)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:1006-1042](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L1006-L1042)
-- [codex-api/realtime_websocket/methods.rs:556-638](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L638)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
 ### 实时数据推送
 
@@ -393,12 +453,14 @@ flowchart TD
 
 `RealtimeWebsocketEvents` 会维护一个活跃转录状态，用于拼接用户和助手的转录片段，并在会话交接时保存完整上下文。这有助于历史回放、调试和诊断 ZIP 保存。
 
+#### 线程实时项持久化
+
+当实时事件进入线程时间轴时，`ThreadRealtimeItem` 提供稳定的持久化形状。它把实时会话 ID、观测时间戳和内容主体组合为一个带 ID 的记录。旧版 `CoreRealtimeItem` 到 `ThreadRealtimeItem` 的转换会把 `Frame` 归一化为 `TranscriptSegment`，从而让下游读取 API 得到更易用的转录段视图。
+
+需要注意，这种转换不会复制频道映射、密封信息或其他未来可能加入的通道字段；调用方如果需要完整帧结构，应选择原始实时接口而不是这条简化转换路径。
+
 **章节来源**   
-- [codex-api/realtime_websocket/protocol_common.rs:20-83](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_common.rs#L20-L83)
-- [codex-api/realtime_websocket/protocol_v1.rs:10-99](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_v1.rs#L10-L99)
-- [codex-api/realtime_websocket/protocol_frameless_bidi.rs:10-99](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs#L10-L99)
-- [codex-api/realtime_websocket/methods.rs:556-760](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L760)
-- [codex-api/realtime_websocket/methods_v2.rs:60-180](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v2.rs#L60-L180)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
 
 ### 客户端连接管理最佳实践
 
@@ -412,12 +474,90 @@ flowchart TD
 | 网络策略变更 | 注意 `WebSocketConnection` 在策略撤销后会返回权限拒绝错误；应停止使用该连接并重建。 |
 | 代理环境 | 不要绕过 `WebSocketConnector`；让代理策略决定出站路由。 |
 | TLS 证书 | 使用应用内建的 TLS 配置；避免自行替换根证书链导致证书验证不一致。 |
-| 日志与诊断 | 关注 `realtime websocket wire` 日志目标和错误事件，便于定位协议不匹配或消息格式问题。 |
+| 日志与诊断 | 关注实时 wire 日志目标和错误事件，便于定位协议不匹配或消息格式问题。 |
+| 搜索后端选择 | 若客户端希望明确选择 Search MCP 或原生 web 搜索，应在 `thread/start`、`thread/resume` 或 `thread/fork` 中传入 `useSearchMcp`。 |
+| 线程实时项 | 持久化语音或会话相关条目时使用 `ThreadRealtimeItem`，而非直接序列化工具内部的中间实时事件结构。 |
 
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:292-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L292-L318)
-- [codex-api/realtime_websocket/methods.rs:556-760](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L760)
-- [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
+
+## 线程会话搜索后端实验字段
+
+本节专门说明 `thread/start`、`thread/resume` 和 `thread/fork` 协议参数中的 `useSearchMcp` 字段。该字段处于实验性接口范围内，不应被视为稳定合约的最终形态；上游可以通过调整 `ExperimentalApi` 注解或序列化行为演进其语义。
+
+### 字段位置与类型
+
+| 方法 | 参数结构 | 字段名 | 类型 | 实验性键 |
+|---|---|---|---|---|
+| `thread/start` | `ThreadStartParams` | `use_search_mcp` | `Option<bool>` | `thread/start.useSearchMcp` |
+| `thread/resume` | `ThreadResumeParams` | `use_search_mcp` | `Option<bool>` | `thread/resume.useSearchMcp` |
+| `thread/fork` | `ThreadForkParams` | `use_search_mcp` | `Option<bool>` | `thread/fork.useSearchMcp`
+
+TypeScript Schema 把字段导出为可空的可选字段，意味着：
+
+- 客户端省略该字段时，字段不参与序列化。
+- 客户端传入 `null` 时，等同于显式告知后端“不覆盖默认搜索路由”。
+- 客户端传入 `true` 或 `false` 时，表示显式选择 Search MCP 或原生 web 搜索。
+
+### 取值与路由语义
+
+| 取值 | 期望行为 | 适用场景 |
+|---|---|---|
+| `true` | 选择 Search MCP 作为搜索结果来源。 | 上层托管 Search MCP 服务器，并且要求结果经过 MCP 权限控制或跨进程资源边界。 |
+| `false` | 选择原生 web 搜索。 | 希望走既有内置搜索实现，而不调用 Search MCP。 |
+| `null` 或省略 | 沿用既定路由逻辑。 | 客户端不希望影响服务端默认搜索决策。 |
+
+由于字段位于线程级参数结构中，它的典型意图是“在此线程建立、恢复或分叉的上下文中影响搜索结果选择”。但当前协议快照中的可见声明并未定义它与后续单次 turn 的 effective 搜索模式、域名限制或会话持久化策略之间的映射关系。因此：
+
+- 不能仅凭该字段证明一次特定模型步骤已被授予域名访问权限。
+- 不能仅凭该字段证明搜索结果已跨重新连接或线程恢复持久化。
+- 若上层还需要 effective 搜索模式、域名限制或会话持久化策略，必须在服务端或后续协议扩展中把这些字段显式建模为请求级参数或上下文对象。
+
+### 请求级别 vs 会话级别的影响
+
+当前实现证据只显示字段存在于三个线程参数结构中，而没有展示它们如何把布尔值转换成执行期的有效搜索模式对象。因此在描述其行为时应保持保守：
+
+1. `use_search_mcp` 是一个请求级开关。
+2. 它会影响本次线程启动、恢复或分叉的搜索后端选择。
+3. 其后继 turn 是否继承该选择，取决于服务端是否把该选择保存到线程状态或 Turn 上下文。
+4. `effective search mode`、`domain restrictions` 和 `session persistence strategy` 应视为服务端执行的搜索上下文属性，不是本协议快照中已定义的线程参数字段。
+
+### 客户端实现建议
+
+| 场景 | 建议 |
+|---|---|
+| 不确定服务端是否支持 Search MCP | 省略 `useSearchMcp`，使路由保持不变。 |
+| 平台明确要求显式选择 Search MCP | 显式传入 `true`；同时记录本次请求的 thread id 以便排查。 |
+| 平台要求禁用 Search MCP | 显式传入 `false`。 |
+| 上游还控制 effective 搜索模式 | 不要把 `useSearchMcp` 当作 effective 搜索模式的完整载体；如需传递更多搜索上下文，应在协议扩展后新增字段。 |
+| 需要追踪搜索结果来源 | 同时记录线程参数、选择的模型、提供商以及后续事件中实际使用的搜索工具标识。 |
+| 需要处理向后兼容 | 对旧客户端省略字段的情况接受默认路由；对新客户端区分 `true` 与 `false`，但不要把它与“永久禁用 web 搜索”混为一谈。 |
+
+```mermaid
+flowchart TD
+    Call["thread/start / resume / fork"] --> HasField{"是否传入 useSearchMcp"}
+    HasField -->|省略| Default["沿用既有搜索路由"]
+    HasField -->|true| Mcp["选择 Search MCP"]
+    HasField -->|false| Native["选择原生 web 搜索"]
+    Mcp --> Validate["服务端校验线程参数与当前权限"]
+    Native --> Validate
+    Default --> Validate
+    Validate --> Effective["生成 effective search 上下文"]
+    Effective --> Tools["准备搜索工具或 MCP 调用"]
+    Tools --> Stream["进入模型推理与实时事件流"]
+```
+
+**图表来源**   
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:380-395](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L380-L395)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:580-595](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L580-L595)
+
+**章节来源**   
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:380-395](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L380-L395)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:580-595](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L580-L595)
 
 ## 能力发现与执行器刷新
 
@@ -448,7 +588,7 @@ exec-server 协议中定义了稳定的方法名、请求体、响应体和进�
 响应中的 `ExecutorPlugin` 使用形如 `<name>@<marketplace>` 的环境本地 ID，并提供远端插件 ID、版本、根路径和已发现插件文件集合；`ExecutorSkill` 的名称可能是由其最近外层插件命名空间限定的最终名称，path 指向 `SKILL.md`，而非父目录。
 
 **章节来源**   
-- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [codex-rs/exec-server-protocol/src/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
 
 ### discoverV2 缓存与失效
 
@@ -484,8 +624,8 @@ exec-server 协议中定义了稳定的方法名、请求体、响应体和进�
 - 不同沙箱上下文会并行保留各自的 discovered result，而 location snapshot 可单独被刷新。
 
 **章节来源**   
-- [exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
-- [exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
+- [codex-rs/exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
 
 ### client_refresh 能力刷新通道
 
@@ -521,11 +661,10 @@ flowchart TD
 ```
 
 **图表来源**   
-- [exec-server/client_refresh.rs:1-60](file://codex-rs/exec-server/src/client_refresh.rs#L1-L60)
-- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [codex-rs/exec-server/src/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
 
 **章节来源**   
-- [exec-server/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
+- [codex-rs/exec-server/src/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
 
 ### 使用建议
 
@@ -558,8 +697,8 @@ sequenceDiagram
 ```
 
 **图表来源**   
-- [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
-- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+- [codex-rs/exec-server/src/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
 
 ## 依赖关系分析
 
@@ -592,8 +731,25 @@ classDiagram
         +routing_affinity()
     }
 
-    class WebsocketAuthPolicy {
-        +authorize_upgrade(headers)
+    class ThreadStartParams {
+        +use_search_mcp : Option&lt;bool&gt;
+        +model
+        +sandbox
+        +effective_search_context
+    }
+
+    class ThreadRealtimeItem {
+        +id
+        +realtime_session_id
+        +observed_at_ms
+        +content
+    }
+
+    class TraceWebSocket {
+        +start(listen_url)
+        +exporter_endpoint()
+        +listen_addr()
+        +wait_for_failure()
     }
 
     class LazyRemoteExecServerClient {
@@ -625,29 +781,29 @@ classDiagram
     RealtimeWebsocketConnection --> RealtimeWebsocketEvents : "事件消费"
     RealtimeWebsocketClient --> WebSocketConnector : "建立底层连接"
     WebSocketConnector --> WebSocketConnection : "封装"
-    WebsocketAuthPolicy --> RealtimeWebsocketClient : "握手前鉴权"
+    ThreadStartParams --> RealtimeWebsocketClient : "线程启动时确定搜索后端"
+    ThreadRealtimeItem --> RealtimeWebsocketEvents : "实时事件持久化形状"
+    TraceWebSocket --> RealtimeWebsocketClient : "独立 trace 通道"
     LazyRemoteExecServerClient --> CapabilityManager : "连接刷新后预取能力"
     CapabilityManager --> ExecutorCapabilityDiscoveryV2Snapshot : "生产共享快照"
     DiscoverV2CapabilitiesRequest --> DiscoverV2CapabilitiesResponse : "发现请求"
 ```
 
 **图表来源**   
-- [codex-api/realtime_websocket/methods.rs:263-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L263-L318)
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
-- [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
-- [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
-- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
-- [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
-- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
+- [codex-rs/otel-trace-websocket/src/lib.rs:40-179](file://codex-rs/otel-trace-websocket/src/lib.rs#L40-L179)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
 
 **章节来源**   
-- [codex-api/realtime_websocket/mod.rs:1-22](file://codex-rs/codex-api/src/endpoint/realtime_websocket/mod.rs#L1-L22)
-- [codex-api/realtime_websocket/methods.rs:880-1120](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L880-L1120)
-- [websocket-client/lib.rs:200-397](file://codex-rs/websocket-client/src/lib.rs#L200-L397)
-- [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
-- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
-- [exec-server/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
-- [exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-240](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L240)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
+- [codex-rs/websocket-client/src/lib.rs:1-200](file://codex-rs/websocket-client/src/lib.rs#L1-L200)
+- [codex-rs/otel-trace-websocket/src/lib.rs:1-179](file://codex-rs/otel-trace-websocket/src/lib.rs#L1-L179)
+- [codex-rs/exec-server-protocol/src/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [codex-rs/exec-server/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
 
 ## 性能与连接保活
 
@@ -659,6 +815,8 @@ classDiagram
 - 事件解析器根据协议版本选择不同分支，避免重复解析。
 - 活跃转录状态使用锁保护，但只在事件处理路径上访问，影响范围有限。
 - CapabilityManager 使用 `OnceCell`、`Semaphore`、`Arc` 和 atomic dirty 标记，避免重复扫描仓库和重复解析能力。
+- 线程参数中的 `use_search_mcp` 是布尔值，不引入额外序列化开销；但若后续扩展为 effective 搜索上下文对象，应考虑对象大小对请求体积和索引成本的影响。
+- OTel trace websocket 使用容量为 1024 的 broadcast channel 转发 trace 批次，单帧上限为 4 MB，掉队客户端会丢弃批量数据而不是阻塞接收端。
 
 ### 连接保活
 
@@ -666,6 +824,7 @@ classDiagram
 - 应用层无需额外心跳，除非业务要求显式心跳语义。
 - 若网络中间设备强制短连接，应在应用层增加业务心跳或定期发送轻量控制消息。
 - 执行器连接刷新不依赖普通 WebSocket 心跳；它由 registry 查找、retirement 和新连接探测组合而成。
+- OTLP trace 接收器使用本地回环监听，trace websocket 不检查 `Origin` 以外的请求头，但上游连接错误会导致该任务退出。
 
 ### 资源释放
 
@@ -673,6 +832,7 @@ classDiagram
 - 不再使用的连接不应继续轮询 `next_event`。
 - 策略撤销后的连接应立即丢弃，不可重试。
 - executor 连接 retire 后不应继续发布环境状态；refresh_connection 负责在连接替换期间取消挂起的连接尝试。
+- OTel trace websocket 桥析构时不 drain 广播队列；应用必须在销毁前 flush trace provider，否则尾部 trace 可能丢失。
 
 [本节为通用指导，不直接分析具体源码行]
 
@@ -691,6 +851,9 @@ classDiagram
 | 重连耗尽 | 连续多次连接失败 | 检查网络、代理、TLS 证书和服务端可用性 |
 | discoverV2 返回列表陈旧 | 未刷新 watcher 也未使用 `force_reload` | 修改文件后重新调用 discover，或启用 refresh/connection refresh |
 | exec 连接刷新无变化 | 观察者持有的 client 已变更或 executor registration 已换 | 检查 registry bundle 是否稳定、调用链是否竞争安装新连接 |
+| 搜索结果不符合预期 | 未显式传入 `useSearchMcp`，或后续 turn 未继承线程参数 | 在 `thread/start`、`thread/resume` 或 `thread/fork` 中显式指定；检查服务端 effective 搜索上下文。 |
+| 线程实时项缺少帧详情 | 使用了对 `Frame` 的 TranscriptSegment 简化转换 | 改用原始实时读取接口，而不是依赖 `From<CoreRealtimeItem>` 的转换实现。 |
+| trace websocket 缺失尾部分发 | 桥未被 flush 或监听任务已退出 | 在销毁 trace 桥前 flush trace provider；检查 `wait_for_failure` 返回的错误。 |
 
 ### 错误分类
 
@@ -702,21 +865,26 @@ classDiagram
 | 鉴权错误 | `WebsocketAuthError` | 升级前鉴权失败 |
 | executor 刷新 | `ExecServerError` | 连接刷新、registry 请求或 protocol 配置错误 |
 | 能力发现失败 | `io::Error` | CapabilityManager 仓库扫描失败 |
+| OTLP trace 转发失败 | `anyhow::Error` | trace 接收器、websocket 监听或任务失败 |
 
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:556-638](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L638)
-- [websocket-client/lib.rs:1-80](file://codex-rs/websocket-client/src/lib.rs#L1-L80)
-- [websocket-auth/lib.rs:360-479](file://codex-rs/websocket-auth/src/lib.rs#L360-L479)
-- [exec-server/discoverV2/capability_manager.rs:100-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L100-L184)
-- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
+- [codex-rs/websocket-client/src/lib.rs:1-200](file://codex-rs/websocket-client/src/lib.rs#L1-L200)
+- [codex-rs/otel-trace-websocket/src/lib.rs:40-179](file://codex-rs/otel-trace-websocket/src/lib.rs#L40-L179)
+- [codex-rs/exec-server-protocol/src/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [codex-rs/exec-server/client_refresh.rs:1-366](file://codex-rs/exec-server/src/client_refresh.rs#L1-L366)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:1-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L1-L184)
 
 ## 结论
 
 Codex 的 WebSocket 实时协议以 `codex-api` 为核心，将多种协议变体统一为内部事件模型，并通过 `websocket-client` 提供安全的网络连接能力，通过 `websocket-auth` 提供灵活的升级前鉴权策略。连接建立过程强调策略校验、代理支持和 TLS 一致性；事件消费过程强调协议版本适配、活跃转录维护和清晰的错误分类。
 
-同时，exec-server 能力发现能力补齐了“实时事件之外”的 executor 库存可见性问题。通过 `capabilities/discoverV2`、`ExecutorCapabilityDiscoveryV2Snapshot`、`CapabilityManager` 和 `client_refresh.rs`，Codex 可以将 executor 的插件、技能和 MCP 配置纳入模型决策上下文，并在 executor 替换或文件 watcher 变更时刷新结果。
+线程协议中的 `use_search_mcp` 字段在当前快照中体现为 `thread/start`、`thread/resume` 和 `thread/fork` 请求参数的可选布尔值。它为上层提供了一个明确选择 Search MCP 或原生 web 搜索的请求级入口，而省略该字段时保持既有路由行为不变。文档需要特别注意：该字段本身并未在当前协议快照中定义为 effective 搜索模式、域名限制或会话持久化策略的完整载体；这些搜索上下文属性应视为服务端执行阶段的输入或后续协议扩展。
 
-在实际使用中，建议优先使用 `RealtimeWebsocketClient` 提供的标准接口，避免直接操作底层 WebSocket 流；对于需要高可靠性的场景，应在应用层实现有限的重连策略，并结合日志和诊断数据定位协议不匹配、鉴权失败和网络策略问题。executor 能力侧应结合 `force_reload`、沙箱上下文和 refresh_connection 控制缓存失效，确保提示词、工具与技能始终与实际 executor 保持一致。
+同时，exec-server 能力发现能力补齐了“实时事件之外”的 executor 库存可见性问题。通过 `capabilities/discoverV2`、`ExecutorCapabilityDiscoveryV2Snapshot`、`CapabilityManager` 和 `client_refresh.rs`，Codex 可以将 executor 的插件、技能和 MCP 配置纳入模型决策上下文，并在 executor 替换或文件 watcher 变更时刷新结果。线程级实时项 `ThreadRealtimeItem` 则为语音、转录和会话生命周期事件提供稳定的持久化格式。
+
+在实际使用中，建议优先使用 `RealtimeWebsocketClient` 提供的标准接口，避免直接操作底层 WebSocket 流；对于需要高可靠性的场景，应在应用层实现有限的重连策略，并结合日志和诊断数据定位协议不匹配、鉴权失败和网络策略问题。executor 能力侧应结合 `force_reload`、沙箱上下文和 refresh_connection 控制缓存失效；若需要显式 Search MCP 行为，应在正确的线程参数中传入 `useSearchMcp`，同时谨慎对待 effective 搜索上下文、域名限制和持久化策略的后续扩展。
 
 [本节为总结性内容，不直接分析具体源码行]
 
@@ -735,25 +903,33 @@ Codex 的 WebSocket 实时协议以 `codex-api` 为核心，将多种协议变�
 | 错误 | `error` | `error` | 协议或服务端错误 |
 
 **章节来源**   
-- [codex-api/realtime_websocket/protocol_v1.rs:10-99](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_v1.rs#L10-L99)
-- [codex-api/realtime_websocket/protocol_frameless_bidi.rs:10-99](file://codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs#L10-L99)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
 
 ### 连接示例路径
 
-- 新建实时会话连接：  
-  [codex-api/realtime_websocket/methods.rs:922-980](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L922-L980)
+- 线程启动、恢复或分叉中的搜索后端选择：  
+  [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
 
-- WebRTC 旁路侧信道连接：  
-  [codex-api/realtime_websocket/methods.rs:988-1042](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L988-L1042)
+- 线程实时项结构和转录段转换：  
+  [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
 
-- 发送音频帧：  
-  [codex-api/realtime_websocket/methods.rs:292-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L292-L318)
+- 建立 WebSocket 连接与网络策略：  
+  [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
-- 读取下一个事件：  
-  [codex-api/realtime_websocket/methods.rs:556-638](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L638)
+- OTel trace websocket 启动与批量转发：  
+  [codex-rs/otel-trace-websocket/src/lib.rs:40-179](file://codex-rs/otel-trace-websocket/src/lib.rs#L40-L179)
 
-- 关闭连接：  
-  [codex-api/realtime_websocket/methods.rs:314-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L314-L318)
+- 能力发现方法名与数据结构：  
+  [codex-rs/exec-server-protocol/src/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+
+- capability_manager 预热、缓存与刷新：  
+  [codex-rs/exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+
+- 连接刷新与连接生命周期同步：  
+  [codex-rs/exec-server/src/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+
+- watcher 失效与缓存语义测试：  
+  [codex-rs/exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
 
 - WebSocket 鉴权升级前校验：  
   [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
@@ -761,25 +937,12 @@ Codex 的 WebSocket 实时协议以 `codex-api` 为核心，将多种协议变�
 - WebSocket 连接策略与 TLS 包装：  
   [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
 
-- 能力发现方法名与数据结构：  
-  [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
-
-- capability_manager 预热、缓存与刷新：  
-  [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
-
-- 连接刷新与连接生命周期同步：  
-  [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
-
-- watcher 失效与缓存语义测试：  
-  [exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
-
 **章节来源**   
-- [codex-api/realtime_websocket/methods.rs:292-318](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L292-L318)
-- [codex-api/realtime_websocket/methods.rs:556-638](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L556-L638)
-- [codex-api/realtime_websocket/methods.rs:922-1042](file://codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L922-L1042)
-- [websocket-auth/lib.rs:300-420](file://codex-rs/websocket-auth/src/lib.rs#L300-L420)
-- [websocket-client/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
-- [exec-server-protocol/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
-- [exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
-- [exec-server/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
-- [exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
+- [codex-rs/app-server-protocol/src/protocol/v2/thread.rs:60-190](file://codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L60-L190)
+- [codex-rs/app-server-protocol/src/protocol/v2/realtime.rs:20-220](file://codex-rs/app-server-protocol/src/protocol/v2/realtime.rs#L20-L220)
+- [codex-rs/websocket-client/src/lib.rs:120-220](file://codex-rs/websocket-client/src/lib.rs#L120-L220)
+- [codex-rs/otel-trace-websocket/src/lib.rs:40-179](file://codex-rs/otel-trace-websocket/src/lib.rs#L40-L179)
+- [codex-rs/exec-server-protocol/src/capabilities.rs:1-133](file://codex-rs/exec-server-protocol/src/capabilities.rs#L1-L133)
+- [codex-rs/exec-server/discoverV2/capability_manager.rs:60-184](file://codex-rs/exec-server/src/discoverV2/capability_manager.rs#L60-L184)
+- [codex-rs/exec-server/src/client_refresh.rs:120-320](file://codex-rs/exec-server/src/client_refresh.rs#L120-L320)
+- [codex-rs/exec-server/discoverV2/tests/capability_watchers_tests.rs:1-200](file://codex-rs/exec-server/src/discoverV2/tests/capability_watchers_tests.rs#L1-L200)
